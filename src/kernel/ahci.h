@@ -12,6 +12,7 @@ u32  ahci_disk_sectors(int idx);
 const char *ahci_disk_model(int idx);
 int  ahci_disk_read(int idx, u32 lba, u8 count, void *buf);
 int  ahci_disk_write(int idx, u32 lba, u8 count, const void *buf);
+int  ahci_disk_flush(int idx);
 int  ahci_selftest(void);
 int  ahci_present(void);
 

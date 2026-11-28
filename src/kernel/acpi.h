@@ -11,6 +11,7 @@ typedef struct {
     int  xsdt;
     u32  tables;
     u32  lapic_count;
+    u64  lapic_base;          /* MADT Local APIC Address（0 = MADT 未提供） */
     u16  pm1a_cnt;
     u16  pm1b_cnt;
     u16  reset_port;

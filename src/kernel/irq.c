@@ -27,9 +27,11 @@ void pic_remap(void)
     outb(PIC1_DATA, 0x01);      /* ICW4: 8086 模式 */
     outb(PIC2_DATA, 0x01);
 
-    /* 只打开：IRQ0(PIT)、IRQ1(键盘)、IRQ2(级联)、IRQ12(鼠标)、IRQ14(ATA) */
-    u8 m1 = (u8)~(1 << 0 | 1 << 1 | 1 << 2 | 1 << 4);
-    u8 m2 = (u8)~(1 << 4 | 1 << 6);
+    /* 输入设备走 8042 轮询（见 input.c）：IRQ1/IRQ12 保持屏蔽，
+     * 避免每字节一次中断以及 IRQ 与轮询抢同一个 0x60 字节。
+     * 只打开：IRQ0(PIT)、IRQ2(级联)、IRQ4(串口)、IRQ14(ATA)。 */
+    u8 m1 = (u8)~(1 << 0 | 1 << 2 | 1 << 4);
+    u8 m2 = (u8)~(1 << 6);
     outb(PIC1_DATA, m1);
     outb(PIC2_DATA, m2);
 }
@@ -64,20 +66,28 @@ void irq_dispatch(u32 irq)
         g_ticks++;
         break;
     case 1: {                                /* 键盘 */
-        u8 sc = inb(0x60);
-        if (g_irq_count[1] <= 8) {           /* 只记录前 8 个，便于定位又不刷屏 */
-            serial_puts("[kernel] irq1 sc=0x");
-            char b[4];
-            itou(sc, b, 16, 2);
-            serial_puts(b);
-            serial_puts("\n");
+        /* 轮询兜底可能已经先读走这个字节；只有 OBF 仍置位且来源是键盘
+         * （bit5=0）时才读 0x60，避免 QEMU 在 OBF=0 时返回上次的陈旧值。 */
+        u8 st = inb(0x64);
+        if ((st & 1) && !(st & 0x20)) {
+            u8 sc = inb(0x60);
+            if (g_irq_count[1] <= 8) {           /* 只记录前 8 个，便于定位又不刷屏 */
+                serial_puts("[kernel] irq1 sc=0x");
+                char b[4];
+                itou(sc, b, 16, 2);
+                serial_puts(b);
+                serial_puts("\n");
+            }
+            kbd_irq_push(sc);
         }
-        kbd_irq_push(sc);
         break;
     }
     case 12: {                               /* PS/2 鼠标 */
-        u8 b = inb(0x60);
-        mouse_irq_push(b);
+        u8 st = inb(0x64);
+        if ((st & 1) && (st & 0x20)) {
+            u8 b = inb(0x60);
+            mouse_irq_push(b);
+        }
         break;
     }
     case 14:                                 /* ATA */

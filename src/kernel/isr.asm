@@ -65,21 +65,24 @@ ISR_NOERR v
 %endrep
 
 isr_common:
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
+    ; 保存顺序与 syscall_dispatch 的 regs[] 索引一致：
+    ;   regs[0]=rax, [1]=rbx, [2]=rcx, [3]=rdx, [4]=rsi, [5]=rdi, [6]=rbp, [7..14]=r8..r15
+    ; 入栈需倒序：先 r15，最后 rax（rsp 指向 rax）
     push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
 
     ; 栈布局（从低到高）：rax..r15 (120B), vector, error, rip, cs, rflags
     mov rdi, [rsp + 120]
@@ -94,21 +97,21 @@ isr_common:
     call isr_dispatch
     mov rsp, rbp
 
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
     pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
     add rsp, 16
     iretq
 

@@ -7,6 +7,7 @@
 #define BOOTINFO_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #define BOOTINFO_ADDR   0x7000u
 #define BOOTINFO_MAGIC  0x31444d55u      /* "UMD1" */
@@ -36,6 +37,12 @@ typedef struct {
     uint32_t memmap_count;      /* +104 条目数 */
     uint32_t debug_idt_base;    /* +108 IDT 基址（调试约定，供测试工具投递中断） */
     uint32_t env_flags;         /* +112 bit0 = 没有 GDT/IDT 模型（模拟器），跳过 ring3 */
+    uint32_t reserved1[3];      /* +116..+127 保留，把 RSDP 字段对齐到 +128 */
+    uint32_t rsdp_addr_lo;      /* +128 ACPI RSDP 物理地址低 32 位（0 = 未提供） */
+    uint32_t rsdp_addr_hi;      /* +132 高 32 位（EFI 路径由 loader 从配置表取） */
 } bootinfo_t;
+
+/* 编译期确认 RSDP 字段 offset，loader.asm / efi_loader.c 按 +128 写 */
+_Static_assert(offsetof(bootinfo_t, rsdp_addr_lo) == 128, "bootinfo.rsdp_addr_lo offset");
 
 #endif

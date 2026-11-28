@@ -14,6 +14,7 @@ typedef unsigned int u32;
 #define SYS_getpid 5
 #define SYS_sleep 6
 #define SYS_brk 7
+#define SYS_audio_write 11
 
 long syscall3(long num, long a, long b, long c);
 long write(int fd, const void *buf, u64 len);
@@ -24,6 +25,7 @@ int  brk(void *addr);
 int  open(const char *path, int flags);
 int  read(int fd, void *buf, u64 len);
 int  close(int fd);
+int  audio_write(const void *buf, u64 len);   /* P21：S16 立体声 48kHz */
 
 void *malloc(u64 n);
 void  free(void *p);

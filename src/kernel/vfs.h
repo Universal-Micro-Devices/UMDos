@@ -32,6 +32,7 @@ int  vfs_selftest(void);
 /* P11/P12：目录操作与权限 */
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
+int  vfs_dir_index(const char *path);      /* P20: dir index or -1 */
 void vfs_set_role(int role);
 int  vfs_role(void);
 

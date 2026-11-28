@@ -152,18 +152,23 @@ int vfs_open(const char *path, int flags)
     if (!path || path[0] != '/') return -1;
     if ((flags & VFS_O_CREAT) && !write_allowed(path)) return -1;
 
-    /* /proc 虚拟文件（P10） */
+    /* /proc 虚拟文件（P10/P19） */
     if (slen(path) > 6 && path[1] == 'p' && path[2] == 'r' && path[3] == 'o' &&
         path[4] == 'c' && path[5] == '/') {
-        char *mb = (char *)kmalloc(512);
+        char *mb = (char *)kmalloc(PROC_BUF);
         if (!mb) return -1;
         u32 n = 0;
+        int found = 1;
         const char *f = path + 6;
-        if (streq(f, "version")) n = proc_format_version(mb, 512);
-        else if (streq(f, "meminfo")) n = proc_format_meminfo(mb, 512);
-        else if (streq(f, "tasks")) n = proc_format_tasks(mb, 512);
-        else if (streq(f, "mounts")) n = proc_format_mounts(mb, 512);
-        else {
+        if (streq(f, "version")) n = proc_format_version(mb, PROC_BUF);
+        else if (streq(f, "cpuinfo")) n = proc_format_cpuinfo(mb, PROC_BUF);
+        else if (streq(f, "meminfo")) n = proc_format_meminfo(mb, PROC_BUF);
+        else if (streq(f, "uptime")) n = proc_format_uptime(mb, PROC_BUF);
+        else if (streq(f, "ps")) n = proc_format_ps(mb, PROC_BUF);
+        else if (streq(f, "tasks")) n = proc_format_tasks(mb, PROC_BUF);
+        else if (streq(f, "mounts")) n = proc_format_mounts(mb, PROC_BUF);
+        else found = 0;
+        if (!found) {
             kfree(mb);
             return -1;
         }
@@ -373,8 +378,10 @@ int vfs_readdir(const char *path, int index, char *name, u32 cap, u32 *size, int
     }
 
     if (slen(path) == 5 && path[1] == 'p' && path[2] == 'r' && path[3] == 'o' && path[4] == 'c') {
-        static const char *names[4] = { "version", "meminfo", "tasks", "mounts" };
-        if (index < 0 || index > 3) return -1;
+        static const char *names[7] = {
+            "cpuinfo", "meminfo", "uptime", "version", "ps", "tasks", "mounts"
+        };
+        if (index < 0 || index > 6) return -1;
         u32 k = 0;
         while (names[index][k] && k < cap - 1) {
             name[k] = names[index][k];
@@ -638,4 +645,14 @@ int vfs_unlink(const char *path)
     int rc = fs_unlink(name);
     fs_set_dir(saved);
     return rc == 0 ? 0 : -1;
+}
+
+
+/* P20: resolve a directory path to its dirent index (-1 if missing) */
+int vfs_dir_index(const char *path)
+{
+    u32 dir = 0;
+    if (!path || path[0] != '/' || path[1] == 0) return -1;
+    if (resolve_dir(path, &dir) != 0) return -1;
+    return (int)dir;
 }

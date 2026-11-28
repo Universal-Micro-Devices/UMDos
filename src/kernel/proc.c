@@ -1,15 +1,18 @@
-/* proc.c - 进程控制块、fork 雏形、/proc 生成（P10）
+/* proc.c - 进程控制块、fork 雏形、/proc 生成（P10/P19）
  *
  * 现状：
  *   - 每个进程有独立 PCB 与 fd 表（fd 表通过 kmalloc 分配，32 项）；
  *   - 内核本身是 0 号进程，演示线程挂在其下；
  *   - fork() 克隆 PCB 与 fd 表，子进程进入 READY（用户态抢占调度留到 P11）；
- *   - /proc 是 VFS 里的只读虚拟目录：version / meminfo / tasks / mounts。
+ *   - /proc 是 VFS 里的只读虚拟目录：
+ *       cpuinfo / meminfo / uptime / version / ps / tasks / mounts。
  */
 #include "proc.h"
 #include "io.h"
 #include "mem.h"
 #include "task.h"
+#include "irq.h"
+#include "version.h"
 
 static proc_t g_procs[PROC_MAX];
 static proc_t *g_cur;
@@ -50,6 +53,28 @@ static char *append_num(char *p, char *end, u64 v, int base)
     }
     while (n > 0 && p < end) *p++ = tmp[--n];
     return p;
+}
+
+/* 两位补零（uptime 的百分秒） */
+static char *append_2(char *p, char *end, u32 v)
+{
+    if (v > 99) v = 99;
+    if (p < end) *p++ = (char)('0' + v / 10);
+    if (p < end) *p++ = (char)('0' + v % 10);
+    return p;
+}
+
+static void cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d)
+{
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                     : "a"(leaf), "c"(sub));
+}
+
+static char *append_flag(char *p, char *end, const char *name, int on)
+{
+    if (!on) return p;
+    p = append(p, end, " ");
+    return append(p, end, name);
 }
 
 void proc_init(void)
@@ -149,9 +174,8 @@ int proc_fork(void)
 }
 
 /* ---------------- /proc ---------------- */
-#define PROC_BUF 512
 
-u32 proc_format_tasks(char *buf, u32 cap)
+u32 proc_format_ps(char *buf, u32 cap)
 {
     char *p = buf, *end = buf + cap - 1;
     p = append(p, end, "PID  PPID STATE   NAME\n");
@@ -173,10 +197,114 @@ u32 proc_format_tasks(char *buf, u32 cap)
     return (u32)(p - buf);
 }
 
+/* 兼容 P10 的 /proc/tasks 与外壳 ps 命令 */
+u32 proc_format_tasks(char *buf, u32 cap)
+{
+    return proc_format_ps(buf, cap);
+}
+
+u32 proc_format_cpuinfo(char *buf, u32 cap)
+{
+    char *p = buf, *end = buf + cap - 1;
+    u32 a = 0, b = 0, c = 0, d = 0;
+    char vendor[13];
+    char brand[49];
+
+    cpuid(0, 0, &a, &b, &c, &d);
+    vendor[0] = (char)(b & 0xFF); vendor[1] = (char)((b >> 8) & 0xFF);
+    vendor[2] = (char)((b >> 16) & 0xFF); vendor[3] = (char)((b >> 24) & 0xFF);
+    vendor[4] = (char)(d & 0xFF); vendor[5] = (char)((d >> 8) & 0xFF);
+    vendor[6] = (char)((d >> 16) & 0xFF); vendor[7] = (char)((d >> 24) & 0xFF);
+    vendor[8] = (char)(c & 0xFF); vendor[9] = (char)((c >> 8) & 0xFF);
+    vendor[10] = (char)((c >> 16) & 0xFF); vendor[11] = (char)((c >> 24) & 0xFF);
+    vendor[12] = 0;
+
+    u32 max_ext = 0;
+    cpuid(0x80000000u, 0, &max_ext, &b, &c, &d);
+    brand[0] = 0;
+    if (max_ext >= 0x80000004u) {
+        for (u32 leaf = 0x80000002u; leaf <= 0x80000004u; leaf++) {
+            cpuid(leaf, 0, &a, &b, &c, &d);
+            u32 regs[4] = { a, b, c, d };
+            for (u32 i = 0; i < 4; i++) {
+                for (u32 j = 0; j < 4; j++) {
+                    u32 idx = (leaf - 0x80000002u) * 16u + i * 4u + j;
+                    brand[idx] = (char)((regs[i] >> (j * 8)) & 0xFF);
+                }
+            }
+        }
+        brand[48] = 0;
+    }
+    char *bs = brand;
+    while (*bs == ' ') bs++;
+    int bl = 0;
+    while (bs[bl]) bl++;
+    while (bl > 0 && bs[bl - 1] == ' ') bl--;
+    bs[bl] = 0;
+    if (!*bs) bs = "unknown x86_64 CPU";
+
+    cpuid(1, 0, &a, &b, &c, &d);
+    u32 base_family = (a >> 8) & 0xF;
+    u32 ext_family = (a >> 20) & 0xFF;
+    u32 family = base_family;
+    if (base_family == 0xF) family = base_family + ext_family;
+    u32 base_model = (a >> 4) & 0xF;
+    u32 ext_model = (a >> 16) & 0xF;
+    u32 model = base_model | (ext_model << 4);
+    u32 logical = (b >> 16) & 0xFF;
+    if (!logical) logical = 1;
+
+    p = append(p, end, "processor       : 0\nvendor_id       : ");
+    p = append(p, end, vendor);
+    p = append(p, end, "\ncpu family      : ");
+    p = append_num(p, end, family, 10);
+    p = append(p, end, "\nmodel           : ");
+    p = append_num(p, end, model, 10);
+    p = append(p, end, "\nmodel name      : ");
+    p = append(p, end, bs);
+    p = append(p, end, "\nstepping        : ");
+    p = append_num(p, end, a & 0xF, 10);
+    p = append(p, end, "\nlogical cpus    : ");
+    p = append_num(p, end, logical, 10);
+    p = append(p, end, "\nflags           :");
+    p = append_flag(p, end, "fpu",   d & (1u << 0));
+    p = append_flag(p, end, "tsc",   d & (1u << 4));
+    p = append_flag(p, end, "msr",   d & (1u << 5));
+    p = append_flag(p, end, "pae",   d & (1u << 6));
+    p = append_flag(p, end, "apic",  d & (1u << 9));
+    p = append_flag(p, end, "sep",   d & (1u << 11));
+    p = append_flag(p, end, "pge",   d & (1u << 13));
+    p = append_flag(p, end, "cmov",  d & (1u << 15));
+    p = append_flag(p, end, "pat",   d & (1u << 16));
+    p = append_flag(p, end, "mmx",   d & (1u << 23));
+    p = append_flag(p, end, "fxsr",  d & (1u << 24));
+    p = append_flag(p, end, "sse",   d & (1u << 25));
+    p = append_flag(p, end, "sse2",  d & (1u << 26));
+    p = append(p, end, "\n");
+    if (max_ext >= 0x80000008u) {
+        cpuid(0x80000008u, 0, &a, &b, &c, &d);
+        p = append(p, end, "address sizes   : ");
+        p = append_num(p, end, a & 0xFF, 10);
+        p = append(p, end, " bits physical, ");
+        p = append_num(p, end, (a >> 8) & 0xFF, 10);
+        p = append(p, end, " bits virtual\n");
+    }
+    *p = 0;
+    return (u32)(p - buf);
+}
+
 u32 proc_format_meminfo(char *buf, u32 cap)
 {
     char *p = buf, *end = buf + cap - 1;
-    p = append(p, end, "frames_total ");
+    u32 total_kb = mem_total_kb();
+    u32 free_kb = mem_frames_free() * 4u;
+    p = append(p, end, "MemTotal:       ");
+    p = append_num(p, end, total_kb, 10);
+    p = append(p, end, " kB\nMemFree:        ");
+    p = append_num(p, end, free_kb, 10);
+    p = append(p, end, " kB\nMemAvailable:   ");
+    p = append_num(p, end, free_kb, 10);
+    p = append(p, end, " kB\nframes_total ");
     p = append_num(p, end, mem_frames_total(), 10);
     p = append(p, end, "\nframes_free ");
     p = append_num(p, end, mem_frames_free(), 10);
@@ -187,11 +315,26 @@ u32 proc_format_meminfo(char *buf, u32 cap)
     return (u32)(p - buf);
 }
 
+u32 proc_format_uptime(char *buf, u32 cap)
+{
+    char *p = buf, *end = buf + cap - 1;
+    u32 ticks = pit_ticks();            /* PIT 100Hz（irq.c） */
+    u32 sec = ticks / 100u;
+    u32 cs = ticks % 100u;
+    p = append_num(p, end, sec, 10);
+    p = append(p, end, ".");
+    p = append_2(p, end, cs);
+    p = append(p, end, " 0.00\n");     /* 第二列：空闲累计（当前未统计，固定 0） */
+    *p = 0;
+    return (u32)(p - buf);
+}
+
 u32 proc_format_version(char *buf, u32 cap)
 {
     char *p = buf, *end = buf + cap - 1;
-    p = append(p, end, "UMDos 64-bit\n");
-    p = append(p, end, "kernel: 64-bit\n");
+    p = append(p, end, UMDOS_VERSION_LINE " (x86_64)\n");
+    p = append(p, end, "kernel: 64-bit P19 procfs\n");
+    p = append(p, end, "version: " UMDOS_VERSION "\n");
     *p = 0;
     return (u32)(p - buf);
 }
@@ -244,6 +387,13 @@ int proc_selftest(void)
     int gen_ok = (m > 0 && v > 0 && mt > 0);
     ok &= gen_ok;
 
+    /* P19：五个核心文件都必须能生成非空内容 */
+    u32 ci = proc_format_cpuinfo(buf, sizeof(buf));
+    u32 up = proc_format_uptime(buf, sizeof(buf));
+    u32 ps = proc_format_ps(buf, sizeof(buf));
+    int p19_ok = (ci > 0 && up > 0 && ps > 0 && m > 0 && v > 0);
+    ok &= p19_ok;
+
     serial_puts("[kernel] proc selftest: ");
     serial_puts(ok ? "fork/fd/tasks/proc ok" : "FAILED");
     serial_puts(" (fork_ok=");
@@ -255,5 +405,7 @@ int proc_selftest(void)
     serial_puts(" proc=");
     serial_putc((char)('0' + gen_ok));
     serial_puts(")\n");
+    serial_puts(p19_ok ? "[kernel] proc: procfs cpuinfo/meminfo/uptime/version/ps ok\n"
+                       : "[kernel] proc: procfs FAILED\n");
     return ok ? 0 : -1;
 }

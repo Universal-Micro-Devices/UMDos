@@ -5,6 +5,7 @@
  * 重启：优先 FADT 的 RESET_REG（ACPI 2.0+），否则用键盘控制器 0x64<-0xFE。
  */
 #include "acpi.h"
+#include "bootinfo.h"
 #include "io.h"
 
 static acpi_info_t g_acpi;
@@ -115,6 +116,29 @@ static int sig4(const u8 *p, const char *s)
     return 1;
 }
 
+/* 校验一个候选 RSDP：签名、revision 与 checksum。
+ * 物理内存有 0..4GB 恒等映射，调用者负责把地址限制在这个范围内。
+ * 返回 1 = 可用，0 = 不是有效 RSDP。 */
+static int rsdp_valid(const rsdp_t *p)
+{
+    static const char sig[8] = { 'R', 'S', 'D', ' ', 'P', 'T', 'R', ' ' };
+    for (int i = 0; i < 8; i++)
+        if (p->sig[i] != (u8)sig[i]) return 0;
+
+    if (p->rev >= 2) {
+        u32 len = p->len;
+        if (p->rev > 6) return 0;              /* 已知 ACPI 1.0..6.x */
+        if (len < 36 || len > 4096) return 0;  /* 防止用垃圾长度读越界 */
+        if (sum8((const u8 *)p, len) != 0) return 0;
+        if (!p->xsdt && !p->rsdt) return 0;    /* 至少有一个根表 */
+    } else {
+        if (p->rev != 0 && p->rev != 1) return 0;
+        if (sum8((const u8 *)p, 20) != 0) return 0;
+        if (!p->rsdt) return 0;
+    }
+    return 1;
+}
+
 const acpi_info_t *acpi_info(void) { return &g_acpi; }
 
 u32 acpi_lapic_ids(u32 *out, u32 cap)
@@ -130,15 +154,37 @@ const acpi_info_t *acpi_init(void)
     g_acpi.slp_typa = 5;
     g_root = 0;
     g_root_count = 0;
+    g_lapic_n = 0;
 
-    /* 1) 在 0xE0000..0xFFFFF 里找 "RSD PTR " */
+    /* 1) 优先使用 loader 经 bootinfo 传入的 RSDP（UEFI 配置表路径）。
+     *    BIOS 路径的 loader.asm 会把 +128/+132 显式清零，所以这里为 0 就扫描。 */
     rsdp_t *rsdp = 0;
-    for (u32 addr = 0xE0000; addr < 0x100000; addr += 16) {
-        const u8 *p = (const u8 *)(u64)addr;
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
-            rsdp = (rsdp_t *)(u64)addr;
-            break;
+    int from_efi = 0;
+    const bootinfo_t *bi = (const bootinfo_t *)(u64)BOOTINFO_ADDR;
+    if (bi->magic == BOOTINFO_MAGIC && (bi->rsdp_addr_lo || bi->rsdp_addr_hi)) {
+        u64 pa = (u64)bi->rsdp_addr_lo | ((u64)bi->rsdp_addr_hi << 32);
+        /* 注意：OVMF 的 RSDP 只保证 4 字节对齐（实测 0x...E014），
+         * 不能按规范要求的 16 字节对齐来过滤。 */
+        if (pa >= 0x1000 && pa < 0x100000000ull && (pa & 0x3) == 0 &&
+            rsdp_valid((const rsdp_t *)pa)) {
+            rsdp = (rsdp_t *)pa;
+            from_efi = 1;
+        } else {
+            char b[32];
+            serial_puts("[kernel] acpi: bootinfo rsdp invalid (0x");
+            itou(pa, b, 16, 16);
+            serial_puts(b);
+            serial_puts("), scan fallback\n");
+        }
+    }
+    if (!rsdp) {
+        /* 传统 BIOS 搜索区 0xE0000..0xFFFFF；签名与 checksum 都通过才采用 */
+        for (u32 addr = 0xE0000; addr < 0x100000; addr += 16) {
+            const rsdp_t *p = (const rsdp_t *)(u64)addr;
+            if (rsdp_valid(p)) {
+                rsdp = (rsdp_t *)(u64)addr;
+                break;
+            }
         }
     }
     if (!rsdp) {
@@ -187,6 +233,14 @@ const acpi_info_t *acpi_init(void)
             }
         } else if (sig4(t->sig, "APIC")) {
             g_acpi.madt_ok = 1;
+            /* MADT 固定头 36 字节之后是 Local APIC Address（u32）与 flags。
+             * 不能假设它一定是 0xFEE00000：规范允许固件给出别的物理基址。 */
+            const u8 *raw = (const u8 *)t;
+            if (t->len >= 44) {
+                u32 laddr = 0;
+                for (int k = 0; k < 4; k++) laddr |= (u32)raw[36 + k] << (k * 8);
+                if (laddr) g_acpi.lapic_base = laddr;
+            }
             /* MADT 头部之后是记录序列，统计类型 0（LAPIC） */
             const u8 *p = (const u8 *)t + 44;
             const u8 *end = (const u8 *)t + t->len;
@@ -200,7 +254,14 @@ const acpi_info_t *acpi_init(void)
         }
     }
 
-    serial_puts("[kernel] acpi: rsdp ok");
+    serial_puts("[kernel] acpi: rsdp ok (");
+    serial_puts(from_efi ? "efi" : "bios");
+    serial_puts(") rev=");
+    {
+        char b[8];
+        itou(rsdp->rev, b, 10, 0);
+        serial_puts(b);
+    }
     if (g_acpi.xsdt) serial_puts(" xsdt");
     serial_puts(" tables=");
     {
@@ -208,7 +269,15 @@ const acpi_info_t *acpi_init(void)
         itou(g_acpi.tables, b, 10, 0);
         serial_puts(b);
     }
-    serial_puts(g_acpi.fadt_ok ? " fadt" : "");
+    if (g_acpi.fadt_ok) {
+        serial_puts(" fadt");
+        if (g_acpi.pm1a_cnt) {
+            char b[8];
+            serial_puts(" pm1a=0x");
+            itou(g_acpi.pm1a_cnt, b, 16, 4);
+            serial_puts(b);
+        }
+    }
     serial_puts(g_acpi.madt_ok ? " madt" : "");
     serial_puts(" lapic=");
     {

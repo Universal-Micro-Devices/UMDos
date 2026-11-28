@@ -1,5 +1,21 @@
 /* libk.c - freestanding 字符串/内存函数（内核不链接 libc） */
 #include "io.h"
+#include "spinlock.h"
+
+/* 串口整行输出的互斥：SMP 下 BSP/AP 可能同时打印（见 io.h serial_puts） */
+static spinlock_t g_serial_lock;
+
+void serial_lock(void) { spin_lock(&g_serial_lock); }
+void serial_unlock(void) { spin_unlock(&g_serial_lock); }
+
+/* 行拼接：把 src 追加到 dst（返回新的末尾），配合 itou() 让一行日志
+ * 只用一次 serial_puts 输出，多核下整行不会被另一个 CPU 插字符。 */
+char *kputs(char *dst, const char *src)
+{
+    while (*src) *dst++ = *src++;
+    *dst = 0;
+    return dst;
+}
 
 void *memset(void *dst, int c, size_t n)
 {

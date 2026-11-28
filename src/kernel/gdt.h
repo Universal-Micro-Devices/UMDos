@@ -16,6 +16,7 @@
 #define SEL_TSS   0x28
 
 void gdt_init(void);
+u64  gdt_desc_addr(void);          /* AP 跳板加载内核 GDT 用（GDTR 地址） */
 void tss_set_rsp0(u64 rsp0);
 u64  tss_rsp0(void);
 u16  tss_iomap_base(void);

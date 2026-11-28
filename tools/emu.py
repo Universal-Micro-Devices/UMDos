@@ -74,7 +74,7 @@ class Machine:
         self.int_log = []
         self.debug_kbd = False
         self.mu = Uc(UC_ARCH_X86, UC_MODE_16)
-        self.mu.mem_map(0, 0x100000)
+        self.mu.mem_map(0, 0x400000)
         self.write_acpi_tables()
         self.mu.mem_map(self.fb, 0x1000000)
         self.mu.mem_write(0x7C00, bytes(self.img[:512]))
@@ -426,7 +426,7 @@ def main():
     # 4) 切 64 位
     mem = bytes(m.mu.mem_read(0, 0x100000))
     mu = Uc(UC_ARCH_X86, UC_MODE_64)
-    mu.mem_map(0, 0x100000)
+    mu.mem_map(0, 0x400000)
     mu.mem_map(m.fb, 0x1000000)
     mu.mem_write(0, mem)
     for r_, v in ((UC_X86_REG_CS,0x08),(UC_X86_REG_DS,0),(UC_X86_REG_ES,0),

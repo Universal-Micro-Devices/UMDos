@@ -6,10 +6,20 @@
 import os, subprocess, sys, struct, hashlib
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import reprobuild  # noqa: E402  （tools 在 sys.path 之后才能导入）
 SRC = os.path.join(ROOT, "src")
 INC = os.path.join(SRC, "inc")
 BIN = os.path.join(ROOT, "bin")
 VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
+
+# --- final_release: base snapshot guard (begin) ---
+# Workflow: releases/v2.6.11 (base) must never contain installer/.
+if VERSION == "v2.6.11" and os.path.isdir(os.path.join(ROOT, "installer")):
+    raise SystemExit(
+        "base snapshot must not contain installer/: remove installer/ before building "
+        "(releases/v2.6.11 is base, without the setup wizard)")
+# --- final_release: base snapshot guard (end) ---
 IMG = os.path.join(ROOT, "UMDos %s floppy.img" % VERSION)
 HDD = os.path.join(ROOT, "UMDos %s hdd.img" % VERSION)
 ISO = os.path.join(ROOT, "UMDos %s.iso" % VERSION)
@@ -26,13 +36,13 @@ HDD_SIZE = 16 * 1024 * 1024    # 16MB
 
 # C 内核与文件系统镜像
 KERNEL_LBA = 50
-KERNEL_SECTORS = 320           # 96KB（覆盖 .bss，见 P2）
+KERNEL_SECTORS = 448           # 229KB（.bss + P17/P19/P20/P21）
 FS_LBA = 512
 FS_SECTORS = 256               # 128KB
 KERNEL_SRC = os.path.join(SRC, "kernel")
-KERNEL_C = ["libk.c", "kmain.c", "gfx.c", "input.c", "idt.c", "irq.c", "mem.c",
+KERNEL_C = ["libk.c", "kmain.c", "gfx.c", "input.c", "usb_uhci.c", "idt.c", "irq.c", "mem.c",
             "gdt.c", "task.c", "syscall.c", "user.c", "vfs.c", "dev.c", "proc.c", "percpu.c", "smp.c", "pci.c", "ahci.c", "term.c", "sh.c", "sec.c", "acpi.c",
-            "sha256.c", "sha3.c", "auth.c", "fs.c", "ata.c", "ui.c"]
+            "sha256.c", "sha3.c", "auth.c", "fs.c", "ata.c", "audio.c", "ui.c", "pkg.c"]
 ZIG = [sys.executable, "-m", "ziglang", "cc"]
 CFLAGS = ["-target", "x86_64-freestanding", "-ffreestanding", "-fno-stack-protector",
           "-fno-pic", "-mno-red-zone", "-mgeneral-regs-only",
@@ -45,6 +55,30 @@ def sh(cmd):
     if p.returncode != 0:
         raise SystemExit("FAILED: %s\n%s\n%s" % (" ".join(cmd), p.stdout, p.stderr))
     return p.stdout
+
+
+def gen_version_header():
+    """把仓库根 VERSION 注入 src/kernel/version.h（单一版本源，P19）。"""
+    path = os.path.join(KERNEL_SRC, "version.h")
+    text = (
+        "/* version.h - 由 build.py 从仓库根 VERSION 自动生成，请勿手工修改 */\n"
+        "#ifndef UMDOS_VERSION_H\n"
+        "#define UMDOS_VERSION_H\n"
+        "\n"
+        "#define UMDOS_VERSION \"%s\"\n"
+        "#define UMDOS_PRODUCT \"UMDos\"\n"
+        "#define UMDOS_VERSION_LINE UMDOS_PRODUCT \" \" UMDOS_VERSION\n"
+        "\n"
+        "#endif\n"
+    ) % VERSION
+    old = None
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+    if old != text:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    print("  version.h %s" % VERSION)
 
 
 def build_bins():
@@ -136,10 +170,39 @@ def build_kernel():
     print(f"  kernel.bin {len(data):6d} / {need} bytes   LBA {KERNEL_LBA} @ 0x10000   OK")
 
 
+
+def build_packages():
+    """P20: build HELLO.ELF + packages/hello.umpkg (deterministic)."""
+    out = os.path.join(BIN, "hello.elf")
+    sh(ZIG + ["-target", "x86_64-freestanding", "-ffreestanding", "-nostdlib",
+              "-fno-stack-protector", "-fno-pic", "-mcmodel=large", "-mno-red-zone",
+              "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-O2",
+              "-Wl,-T," + os.path.join(ROOT, "user", "link.ld"),
+              "-o", out,
+              os.path.join(ROOT, "user", "libc.c"),
+              os.path.join(ROOT, "user", "hello_app.c")])
+    pkg_dir = os.path.join(ROOT, "packages")
+    os.makedirs(pkg_dir, exist_ok=True)
+    pkg_out = os.path.join(pkg_dir, "hello.umpkg")
+    readme = os.path.join(ROOT, "apps", "hello", "README.TXT")
+    sh([sys.executable, os.path.join(ROOT, "tools", "mkpkg.py"),
+        "--name", "hello", "--title", "Hello UMPkg", "--app-version", "1.0.0",
+        "--exec", "HELLO.ELF",
+        "--file", "HELLO.ELF=" + out,
+        "--file", "README.TXT=" + readme,
+        "-o", pkg_out])
+    print("  hello.umpkg %d bytes (HELLO.ELF %d bytes)" %
+          (os.path.getsize(pkg_out), os.path.getsize(out)))
+
+
 def build_fs():
     """生成 UMDFS 文件系统镜像（128KB），放在分区/固定 LBA。"""
     import fsgen
-    data = fsgen.build(FS_SECTORS * 512)
+    extra = []
+    pkg = os.path.join(ROOT, "packages", "hello.umpkg")
+    if os.path.exists(pkg):
+        extra.append(("HELLO.UMPKG", open(pkg, "rb").read()))
+    data = fsgen.build(FS_SECTORS * 512, extra_files=extra)
     open(os.path.join(BIN, "fs.img"), "wb").write(data)
     print(f"  fs.img    {len(data):6d} bytes   LBA {FS_LBA}   "
           f"{fsgen.FILE_COUNT} files")
@@ -191,8 +254,12 @@ def build_efi():
     sh([sys.executable, os.path.join(efi_dir, "gen_embed.py"),
         os.path.join(BIN, "kernel.bin"), os.path.join(BIN, "fs.img"), embed])
     out = os.path.join(efi_dir, "bootx64.efi")
+    # -s：去掉带随机 PDB GUID 的 CodeView/调试信息（否则每次链接 GUID 都不同）；
+    # /Brepro：让 PE 头使用基于输出内容的时间戳，而不是链接时的当前时间。
+    # 两者一起才能保证 bootx64.efi 字节稳定（它会被打包进 efi.img 和 ISO）。
     sh(ZIG + ["-target", "x86_64-uefi", "-nostdlib", "-fno-stack-protector",
               "-fno-builtin", "-fno-sanitize=all", "-mno-stack-arg-probe",
+              "-s", "-Wl,/Brepro",
               "-I", efi_dir, "-o", out, os.path.join(efi_dir, "efi_loader.c")])
     img = os.path.join(efi_dir, "efi.img")
     sh([sys.executable, os.path.join(efi_dir, "mkfat.py"), out, img])
@@ -205,26 +272,29 @@ def build_iso():
     with open(readme, "w", encoding="ascii", newline="\r\n") as f:
         f.write(README_FOR_ISO)
 
-    iso = pycdlib.PyCdlib()
-    iso.new(interchange_level=1, sys_ident="UMDOS", vol_ident="UMDOS",
-            vol_set_ident=" ", pub_ident_str="UMDOS", preparer_ident_str="UMDOS",
-            app_ident_str="UMDOS BOOTABLE CD")
-    iso.add_file(readme, iso_path="/README.TXT;1")
-    iso.add_file(IMG, iso_path="/UMDOS.IMG;1")
-    iso.add_eltorito("/UMDOS.IMG;1", bootcatfile="/BOOT.CAT;1",
-                     media_name="floppy", boot_load_size=2880, platform_id=0)
-    # P13：UEFI 启动项用 FAT ESP 镜像，写在 /EFI.IMG;1
-    efi_img_path = os.path.join(ROOT, "efi", "efi.img")
-    if os.path.exists(efi_img_path):
-        iso.add_file(efi_img_path, iso_path="/EFI.IMG;1")
-        rec = iso.get_record(iso_path="/EFI.IMG;1")
-        efi_lba = rec.extent_location()
-        efi_sectors = os.path.getsize(efi_img_path) // 512
-    else:
-        efi_lba = 0
-        efi_sectors = 0
-    iso.write(ISO)
-    iso.close()
+    # pycdlib 默认把“现在”写进卷描述符/目录记录；固定为 2026-01-01 UTC，
+    # 让同一份源码重复构建得到字节相同的 ISO。
+    with reprobuild.fixed_iso_time():
+        iso = pycdlib.PyCdlib()
+        iso.new(interchange_level=1, sys_ident="UMDOS", vol_ident="UMDOS",
+                vol_set_ident=" ", pub_ident_str="UMDOS", preparer_ident_str="UMDOS",
+                app_ident_str="UMDOS BOOTABLE CD")
+        iso.add_file(readme, iso_path="/README.TXT;1")
+        iso.add_file(IMG, iso_path="/UMDOS.IMG;1")
+        iso.add_eltorito("/UMDOS.IMG;1", bootcatfile="/BOOT.CAT;1",
+                         media_name="floppy", boot_load_size=2880, platform_id=0)
+        # P13：UEFI 启动项用 FAT ESP 镜像，写在 /EFI.IMG;1
+        efi_img_path = os.path.join(ROOT, "efi", "efi.img")
+        if os.path.exists(efi_img_path):
+            iso.add_file(efi_img_path, iso_path="/EFI.IMG;1")
+            rec = iso.get_record(iso_path="/EFI.IMG;1")
+            efi_lba = rec.extent_location()
+            efi_sectors = os.path.getsize(efi_img_path) // 512
+        else:
+            efi_lba = 0
+            efi_sectors = 0
+        iso.write(ISO)
+        iso.close()
 
     # 在 Boot Catalog 里追加 UEFI 段（platform 0xEF）：段头 0x90 + 条目 0x88
     if efi_lba:
@@ -250,10 +320,19 @@ def build_iso():
 
 
 if __name__ == "__main__":
+    print("== version ==")
+    gen_version_header()
+    # 只重建 UEFI 应用 + FAT ESP + ISO（快速迭代）
+    if "--efi-only" in sys.argv:
+        print("== efi (P13) =="); build_efi()
+        print("== iso =="); build_iso()
+        print("done"); raise SystemExit(0)
     print("== assembling ==")
     build_bins()
     print("== kernel (C) ==")
     build_kernel()
+    print("== packages ==")
+    build_packages()
     print("== filesystem image ==")
     build_fs()
     print("== floppy image ==")

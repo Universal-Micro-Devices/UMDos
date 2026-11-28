@@ -57,6 +57,10 @@ void idt_init(void)
 
 u32 panic_count(void) { return g_panics; }
 
+/* AP 跳板在 64 位阶段用 lidt [idt_desc_addr()] 装载和 BSP 相同的 IDT；
+ * 这样 AP 上的异常只会停住那个 AP（panic 路径），不会三重故障复位整机。 */
+u64 idt_desc_addr(void) { return (u64)(u64)&idtp; }
+
 static const char *exc_name(u64 v)
 {
     static const char *names[32] = {

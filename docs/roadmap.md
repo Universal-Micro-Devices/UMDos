@@ -103,7 +103,7 @@ P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9 → P10 → P11 → P
 |---|---|---|
 | 任务范围 | A 部分 P1–P12 全部完成 | A 部分 + B 部分 P13–P17、P19–P22（P18 不做） |
 | 安装引导 | **无** `installer/`；直接启动进系统 | **含** `installer/` 图形安装引导 |
-| 账号 | 只有 `administrator`，初始密码 `258025`（只存 SHA-3+盐，不存明文） | `user`（名称可改）+ `administrator`，密码安装时设置 |
+| 账号 | 只有 `administrator`，初始密码不写入仓库（只存 SHA-3+盐） | `user`（名称可改）+ `administrator`，密码安装时设置 |
 | 认证存储 | `/config/auth`，`sha3-256$salt$hash`；盐在构建时生成并写入 README 构建记录 | 同左，安装时生成 |
 | 镜像 | `UMDos base v2.6.11.iso` | `UMDos public v2.6.112.iso` |
 | 启动方式 | Legacy + UEFI 混合 ISO | Legacy + UEFI 混合 ISO |

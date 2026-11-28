@@ -16,7 +16,7 @@
 [ORG 0x7E00]
 
 KERNEL_LBA      equ 50
-KERNEL_SECTORS  equ 320
+KERNEL_SECTORS  equ 448
 FS_LBA          equ 512
 FS_SECTORS      equ 256
 HEAD_LBA        equ 9
@@ -46,11 +46,15 @@ start:
     mov si, m_vbe
     call serial_puts
 
+    ; 注意顺序：UMDFS 镜像（128KB）落在 0x80000..0x9FFFF，会覆盖 EBDA
+    ;（VBox/SeaBIOS 都把 bios_dsk 磁盘几何放在 0x9F000 起的 EBDA 里）。
+    ; 所以所有 INT13 读盘必须在 load_fs 之前完成，否则后续读盘会拿到
+    ; 被覆盖成 FS 数据的几何 → "LBA out of range" / "parameters out of range"。
     call load_mbr
     call load_e820
     call load_kernel
-    call load_fs
     call load_head
+    call load_fs                 ; 必须最后：会踩掉 EBDA
     call fill_bootinfo
 
     mov si, m_ok
@@ -63,42 +67,99 @@ start:
     jmp .hang
 
 ; ---------------- 几何参数 ----------------
+; 软盘 / El Torito 1.44MB 仿真固定 18 扇区/道、2 头、80 柱；
+; 硬盘用 INT13 AH=08 读 BIOS 几何（CHS 回退时用），失败才用 18/2 兜底。
 disk_init:
     pusha
+    cmp byte [drive_num], 0x80
+    jae .hdd
+    mov byte [spt], 18
+    mov byte [heads], 2
+    jmp .show
+.hdd:
+    mov byte [want_dpt], 1
     mov ah, 0x08
     mov dl, [drive_num]
     int 0x13
     jc .def
     and cl, 0x3F
+    jz .def
     mov [spt], cl
     inc dh
+    jz .def
     mov [heads], dh
-    popa
-    ret
+    jmp .show
 .def:
     mov byte [spt], 18
     mov byte [heads], 2
+.show:
+    mov si, m_geo
+    call serial_puts
+    mov al, [drive_num]
+    call serial_hex8
+    mov si, m_geospt
+    call serial_puts
+    mov al, [spt]
+    call serial_hex8
+    mov si, m_geoheads
+    call serial_puts
+    mov al, [heads]
+    call serial_hex8
+    mov si, m_crlf
+    call serial_puts
+    cmp byte [want_dpt], 0
+    je .done
+    call dump_dpt
+.done:
     popa
     ret
 
-; ---------------- A20 ----------------
-a20_enable:
+; EDD AH=48：打印 BIOS 视角的总扇区数与几何，用来核对 LBA 范围
+;（VBox 日志里的 "0x8000 sectors"/LCHS=2/255/63 就是这里读到的同一份数据）
+dump_dpt:
     pusha
-    call a20_test
+    mov word [dpt], 0x1A
+    mov ah, 0x48
+    mov si, dpt
+    mov dl, [drive_num]
+    int 0x13
     jc .done
-    in al, 0x92
-    or al, 0x02
-    and al, 0xFE
-    out 0x92, al
-    call a20_test
-    jc .done
-    mov si, m_a20_fail
+    mov si, m_dptsect
+    call serial_puts
+    mov eax, [dpt+0x10]
+    call serial_hex32
+    mov si, m_dbg_chs
+    call serial_puts
+    mov eax, [dpt+4]
+    call serial_hex32
+    mov si, m_dbg_slash
+    call serial_puts
+    mov eax, [dpt+8]
+    call serial_hex32
+    mov si, m_dbg_slash
+    call serial_puts
+    mov eax, [dpt+12]
+    call serial_hex32
+    mov si, m_crlf
+    call serial_puts
+    ; EBDA 段（BDA 0x040E）：bios_dsk 就住在这里，FS 镜像 0x80000..0x9FFFF
+    ; 会盖掉它，所以 load_fs 必须放在所有 INT13 之后（见 start 处的注释）
+    mov si, m_ebda
+    call serial_puts
+    mov ax, [0x040E]
+    call serial_hex16
+    mov si, m_crlf
     call serial_puts
 .done:
     popa
     ret
 
-; 返回 CF=1 表示 A20 已开
+; ---------------- A20 ----------------
+; 说明：旧实现比较 0x500 与 0x510，这两个地址都在 1MB 以下，A20 关掉时也不会别名，
+; 于是永远"检测到已开"，从不真正开 A20。VirtualBox 的 BIOS 交棒时 A20 是关的，
+; 内核堆 0x100000 会别名到 0x000000，写堆就把 0x1000 起的页表踩烂 → 三重故障。
+; 正确做法：写 0000:0500，读 FFFF:0510（线性 0x100500），不等才说明 A20 已开。
+; 返回 CF=1 表示已开；会破坏 CL。
 a20_test:
     push ax
     push bx
@@ -106,36 +167,115 @@ a20_test:
     push es
     xor ax, ax
     mov ds, ax
+    mov ax, 0xFFFF
     mov es, ax
-    mov bx, [0x0500]
-    push bx
-    mov bx, [0x0510]
-    push bx
-
-    mov byte [0x0500], 0x00
-    mov byte [0x0510], 0xFF
     mov al, [0x0500]
-    cmp al, 0xFF
-    je .off
-
-    pop bx
-    mov [0x0510], bx
-    pop bx
-    mov [0x0500], bx
+    mov bl, [es:0x0510]
+    mov byte [0x0500], 0x00
+    mov byte [es:0x0510], 0xFF
+    mov cl, [0x0500]
+    cmp cl, 0xFF
+    mov [es:0x0510], bl             ; 恢复（A20 关时这两条都落到 0x500）
+    mov [0x0500], al
     pop es
     pop ds
     pop bx
     pop ax
+    je .off
     stc
     ret
 .off:
-    pop bx
-    mov [0x0510], bx
-    pop bx
-    mov [0x0500], bx
-    pop es
-    pop ds
-    pop bx
+    clc
+    ret
+
+a20_enable:
+    pusha
+    call a20_test
+    jc .already
+    ; 1) 快速 A20：PS/2 系统控制端口 A（bit1），bit0 保持 0（不复位）
+    in al, 0x92
+    or al, 0x02
+    and al, 0xFE
+    out 0x92, al
+    call a20_test
+    jc .fast
+    ; 2) 键盘控制器 8042：读输出端口 -> 置 bit1 -> 写回
+    call kbc_a20
+    call a20_test
+    jc .kbc
+    mov si, m_a20_fail
+    call serial_puts
+    jmp .done
+.fast:
+    mov si, m_a20_fast
+    call serial_puts
+    jmp .done
+.kbc:
+    mov si, m_a20_kbc
+    call serial_puts
+    jmp .done
+.already:
+    mov si, m_a20_on
+    call serial_puts
+.done:
+    popa
+    ret
+
+; 用 8042 打开 A20（端口 0x92 无效时的兜底）；轮询带超时，不会挂死
+kbc_a20:
+    pusha
+    mov cx, 0xFFFF
+    call kbc_wait_in
+    mov al, 0xAD                    ; 关键盘
+    out 0x64, al
+    mov cx, 0xFFFF
+    call kbc_wait_in
+    mov al, 0xD0                    ; 读输出端口
+    out 0x64, al
+    mov cx, 0xFFFF
+    call kbc_wait_out
+    jc .done
+    in al, 0x60
+    or al, 0x02
+    mov ah, al
+    mov cx, 0xFFFF
+    call kbc_wait_in
+    mov al, 0xD1                    ; 写输出端口
+    out 0x64, al
+    mov cx, 0xFFFF
+    call kbc_wait_in
+    mov al, ah
+    out 0x60, al
+    mov cx, 0xFFFF
+    call kbc_wait_in
+    mov al, 0xAE                    ; 开键盘
+    out 0x64, al
+.done:
+    popa
+    ret
+
+kbc_wait_in:                        ; 等输入缓冲空（CX = 超时）
+    push ax
+.loop:
+    in al, 0x64
+    test al, 0x02
+    jz .ok
+    loop .loop
+.ok:
+    pop ax
+    ret
+
+kbc_wait_out:                       ; 等输出缓冲满，CF=1 超时
+    push ax
+.loop:
+    in al, 0x64
+    test al, 0x01
+    jnz .ok
+    loop .loop
+    pop ax
+    stc
+    ret
+.ok:
     pop ax
     clc
     ret
@@ -143,12 +283,21 @@ a20_test:
 ; ---------------- VBE ----------------
 vbe_init:
     pusha
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
     mov dword [vbe_block], 'VBE2'
     mov ax, 0x4F00
     mov di, vbe_block
     int 0x10
     cmp ax, 0x004F
     jne .fail
+    mov eax, [vbe_block]
+    cmp eax, 'VESA'
+    je .sig_ok
+    cmp eax, 'VBE2'
+    jne .fail
+.sig_ok:
 
     les si, [vbe_block+0x0E]
     mov word [best_mode], 0xFFFF
@@ -171,13 +320,26 @@ vbe_init:
     and dx, 0x0090
     cmp dx, 0x0090
     jne .next
+
     cmp byte [mode_block+0x19], 32
     jne .next
     cmp word [mode_block+0x12], 800
-    jne .fallback
+    jne .try768
     cmp word [mode_block+0x14], 600
+    jne .try768
+    mov ax, [cur_mode]
+    mov [best600], ax
+    jmp .next
+.try768:
+    cmp word [mode_block+0x12], 1024
     jne .fallback
-    jmp .take
+    cmp word [mode_block+0x14], 768
+    jne .fallback
+    cmp word [best768], 0xFFFF
+    jne .next
+    mov ax, [cur_mode]
+    mov [best768], ax
+    jmp .next
 .fallback:
     cmp word [best_mode], 0xFFFF
     jne .next
@@ -187,9 +349,17 @@ vbe_init:
     add si, 2
     jmp .scan
 .scan_end:
-    cmp word [best_mode], 0xFFFF
+    mov ax, [best600]
+    cmp ax, 0xFFFF
+    jne .use_mode
+    mov ax, [best768]
+    cmp ax, 0xFFFF
+    jne .use_mode
+    mov ax, [best_mode]
+    cmp ax, 0xFFFF
     je .fail
-    mov cx, [best_mode]
+.use_mode:
+    mov cx, ax
     mov [cur_mode], cx
     mov ax, 0x4F01
     mov di, mode_block
@@ -224,6 +394,18 @@ vbe_init:
     popa
     ret
 .fail:
+    inc word [vbe_retry]
+    cmp word [vbe_retry], 5
+    jae .give_up
+    popa
+    mov cx, 0x0000
+    mov dx, 0xC350
+    mov ax, 0x8600
+    int 0x15
+    mov si, m_vbe_retry
+    call serial_puts
+    jmp vbe_init
+.give_up:
     mov si, m_vbe_fail
     call serial_puts
     cli
@@ -311,24 +493,32 @@ load_e820:
 
 ; ---------------- 读内核镜像（192 扇区，分两段不跨 64KB） ----------------
 load_kernel:
+    ; 448 sectors = 229376B, 4 chunks of <=64KB
     mov ax, KERNEL_LBA
     mov cx, 128
     xor bx, bx
-    mov dx, KERNEL_SEG
+    mov dx, KERNEL_SEG               ; 0x10000
     call read_sectors_seg
     jc disk_error
 
     mov ax, KERNEL_LBA + 128
-    mov cx, 96
+    mov cx, 128
     xor bx, bx
     mov dx, KERNEL_SEG + 0x1000      ; 0x20000
     call read_sectors_seg
     jc disk_error
 
-    mov ax, KERNEL_LBA + 224
-    mov cx, KERNEL_SECTORS - 224     ; 96 扇区 = 48KB，不跨 64KB 段
+    mov ax, KERNEL_LBA + 256
+    mov cx, 128
     xor bx, bx
-    mov dx, KERNEL_SEG + 0x1C00      ; 0x2C000
+    mov dx, KERNEL_SEG + 0x2000      ; 0x30000
+    call read_sectors_seg
+    jc disk_error
+
+    mov ax, KERNEL_LBA + 384
+    mov cx, KERNEL_SECTORS - 384     ; 64 sectors
+    xor bx, bx
+    mov dx, KERNEL_SEG + 0x3000      ; 0x40000
     call read_sectors_seg
     jc disk_error
     ret
@@ -368,27 +558,65 @@ fill_bootinfo:
     mov dword [BOOTINFO+44], FS_LBA
     mov dword [BOOTINFO+48], FS_SECTORS
     mov dword [BOOTINFO+88], 0              ; 认证改为从 /config/auth 读取
-    mov dword [BOOTINFO+92], 60
+    mov dword [BOOTINFO+92], 3
     mov dword [BOOTINFO+96], 0
+    ; EFI 路径才会填 RSDP（+128/+132）；BIOS 路径必须显式清零，
+    ; 否则 0x7000+128 附近的残留 RAM 会被内核误当成 RSDP 物理地址。
+    mov dword [BOOTINFO+128], 0
+    mov dword [BOOTINFO+132], 0
     ret
 
 ; ---------------- 读扇区：AX=LBA, CX=数量, DX=段, BX=偏移 ----------------
+; VirtualBox 兼容性（7.0.18 实测）：
+;   * 软盘 / El Torito 软盘仿真：VBox BIOS 只有 int13_diskette_function，
+;     不支持 EDD AH=42 → DL<0x80 直接走 CHS（1.44MB 几何 18/2/80）；
+;   * 硬盘：先探测 INT13 扩展（AH=41, BX=55AA），再 EDD AH=42；
+;     失败后复位磁盘重试一次；仍失败才退回 CHS（INT13 AH=08 几何）；
+;   * CHS 逐扇区读，3 次重试 + 控制器复位；柱面 8..9 位并入 CL。
+;   * 失败时串口打印 LBA/计数/段/状态码，便于定位（VBox 下唯一调试手段）。
 read_sectors_seg:
     mov [seg_tmp], dx
     pusha
     mov [rd_lba], ax
     mov [rd_cnt], cx
     mov [rd_off], bx
+    cmp byte [drive_num], 0x80
+    jb .chs
+    mov ah, 0x41                   ; INT13 扩展存在？
+    mov bx, 0x55AA
+    mov dl, [drive_num]
+    int 0x13
+    jc .chs
+    cmp bx, 0xAA55
+    jne .chs
+    test cl, 1                     ; bit0 = EDD 子集支持
+    jz .chs
+    mov ax, [rd_lba]
     mov [dap_lba], ax
     mov word [dap_lba+2], 0
-    mov [dap_cnt], cx
-    mov [dap_off], bx
-    mov [dap_seg], dx
-    mov ah, 0x42
-    mov dl, [drive_num]
+    mov word [dap_lba+4], 0        ; LBA 高 32 位必须清零（VBox 会当成越界）
+    mov word [dap_lba+6], 0
+    mov ax, [rd_cnt]
+    mov [dap_cnt], ax
+    mov ax, [rd_off]
+    mov [dap_off], ax
+    mov ax, [seg_tmp]
+    mov [dap_seg], ax
+    mov bp, 2
+.edd:
     mov si, dap
+    mov dl, [drive_num]
+    mov ah, 0x42
     int 0x13
     jnc .ok
+    mov [rd_ah], ah
+    mov ah, 0x00                   ; 复位后重试
+    mov dl, [drive_num]
+    int 0x13
+    dec bp
+    jnz .edd
+    call dump_edd_fail
+.chs:
     mov ax, [rd_lba]
     mov cx, [rd_cnt]
     mov bx, [rd_off]
@@ -403,6 +631,10 @@ read_sectors_seg:
     stc
     ret
 
+; ---------------- CHS 读（多扇区 + 3 次重试 + 复位） ----------------
+; 软盘 / El Torito 仿真每次 INT13 都要等 FDC 一圈（VBox 实测 ~0.2s/次），
+; 所以按"道内剩余量 / 64KB DMA 边界 / 最多 16 扇区"切块批量读，
+; 把 320+256 扇区的内核/FS 加载从 576 次 INT13 降到 ~40 次。
 read_chs:
     pusha
     mov [ch_lba], ax
@@ -414,25 +646,89 @@ read_chs:
     mov ax, [ch_lba]
     xor dx, dx
     movzx bx, byte [spt]
-    div bx
-    inc dl
-    mov [ch_sec], dl
+    test bx, bx
+    jnz .have_spt
+    mov bx, 18
+.have_spt:
+    div bx                          ; AX = 磁道号, DX = 道内扇区号(0 基)
+    mov [ch_track], ax
+    mov [ch_rem], dl
+    mov ax, [ch_track]
     xor dx, dx
     movzx bx, byte [heads]
-    div bx
-    mov ch, al
-    mov dh, dl
-    mov cl, [ch_sec]
-    mov dl, [drive_num]
+    test bx, bx
+    jnz .have_heads
+    mov bx, 2
+.have_heads:
+    div bx                          ; AX = 柱面, DX = 磁头
+    mov [ch_cyl], al
+    shr ax, 8
+    shl al, 6
+    mov [ch_cylh], al               ; 柱面 bit8..9 -> CL bit6..7
+    mov [ch_head], dl
+    mov al, [ch_rem]
+    inc al
+    mov [ch_sec], al
+    ; n = min(cnt, 道内剩余, 64KB 边界, 16)
+    movzx ax, byte [spt]
+    movzx dx, byte [ch_rem]
+    sub ax, dx
+    mov bx, [ch_cnt]
+    cmp ax, bx
+    jbe .n1
+    mov ax, bx
+.n1:
+    mov dx, 0x10000
+    sub dx, [ch_off]
+    shr dx, 9
+    cmp ax, dx
+    jbe .n2
+    mov ax, dx
+.n2:
+    cmp ax, 16
+    jbe .n3
+    mov ax, 16
+.n3:
+    test ax, ax
+    jnz .n4
+    mov ax, 1
+.n4:
+    mov [ch_n], ax
+    mov bp, 3
+.retry:
     mov bx, [ch_off]
     mov ax, [seg_tmp]
     mov es, ax
-    mov ax, 0x0201
+    mov ch, [ch_cyl]
+    mov cl, [ch_sec]
+    or cl, [ch_cylh]
+    mov dh, [ch_head]
+    mov dl, [drive_num]
+    mov ax, [ch_n]
+    mov ah, 0x02
     int 0x13
-    jc .fail
-    inc word [ch_lba]
-    add word [ch_off], 512
-    dec word [ch_cnt]
+    jnc .done
+    mov [rd_ah], ah
+    mov ah, 0x00                    ; 复位控制器
+    mov dl, [drive_num]
+    int 0x13
+    dec bp
+    jnz .retry
+    cmp word [ch_n], 1              ; 多扇区失败：退回单扇区再试一轮
+    je .give_up
+    mov word [ch_n], 1
+    mov bp, 3
+    jmp .retry
+.give_up:
+    call dump_chs_fail
+    jmp .fail
+.done:
+    mov ax, [ch_n]
+    add [ch_lba], ax
+    mov dx, ax
+    shl ax, 9
+    add [ch_off], ax
+    sub [ch_cnt], dx
     jmp .next
 .ok:
     popa
@@ -441,6 +737,68 @@ read_chs:
 .fail:
     popa
     stc
+    ret
+
+; ---------------- 读失败诊断（串口） ----------------
+dump_edd_fail:
+    pusha
+    mov si, m_edd_fail
+    call serial_puts
+    mov ax, [rd_lba]
+    call serial_hex16
+    mov si, m_dbg_cnt
+    call serial_puts
+    mov ax, [rd_cnt]
+    call serial_hex16
+    mov si, m_dbg_ah
+    call serial_puts
+    mov al, [rd_ah]
+    call serial_hex8
+    mov si, m_dbg_seg
+    call serial_puts
+    mov ax, [seg_tmp]
+    call serial_hex16
+    mov si, m_crlf
+    call serial_puts
+    mov si, m_dbg_dap
+    call serial_puts
+    mov si, dap
+    mov cx, 16
+.daploop:
+    mov al, [si]
+    call serial_hex8
+    inc si
+    loop .daploop
+    mov si, m_crlf
+    call serial_puts
+    popa
+    ret
+
+dump_chs_fail:
+    pusha
+    mov si, m_chs_fail
+    call serial_puts
+    mov ax, [ch_lba]
+    call serial_hex16
+    mov si, m_dbg_chs
+    call serial_puts
+    mov al, [ch_cyl]
+    call serial_hex8
+    mov si, m_dbg_slash
+    call serial_puts
+    mov al, [ch_head]
+    call serial_hex8
+    mov si, m_dbg_slash
+    call serial_puts
+    mov al, [ch_sec]
+    call serial_hex8
+    mov si, m_dbg_ah
+    call serial_puts
+    mov al, [rd_ah]
+    call serial_hex8
+    mov si, m_crlf
+    call serial_puts
+    popa
     ret
 
 disk_error:
@@ -495,11 +853,23 @@ seg_tmp    dw 0
 rd_lba     dw 0
 rd_cnt     dw 0
 rd_off     dw 0
+rd_ah      db 0
 ch_lba     dw 0
 ch_cnt     dw 0
 ch_off     dw 0
 ch_sec     db 0
+ch_cyl     db 0
+ch_cylh    db 0
+ch_head    db 0
+ch_track   dw 0
+ch_rem     db 0
+ch_n       dw 0
+dpt        times 32 db 0
+want_dpt   db 0
+vbe_retry  dw 0
 best_mode  dw 0xFFFF
+best600    dw 0xFFFF
+best768    dw 0xFFFF
 cur_mode   dw 0
 vbe_block  times 512 db 0
 mode_block times 256 db 0
@@ -516,9 +886,28 @@ m_e820     db 'e820 ok', 0x0D, 0x0A, 0
 m_vbe      db 'vbe ok, A20 ok', 0x0D, 0x0A, 0
 m_ok       db 'images loaded, enter protected mode', 0x0D, 0x0A, 0
 m_vbe_fail db 'VBE: no linear framebuffer', 0x0D, 0x0A, 0
+m_vbe_retry db 'VBE retry', 0x0D, 0x0A, 0
+m_a20_on   db 'A20 already on', 0x0D, 0x0A, 0
+m_a20_fast db 'A20 on (port 92h)', 0x0D, 0x0A, 0
+m_a20_kbc  db 'A20 on (8042)', 0x0D, 0x0A, 0
 m_a20_fail db 'A20: enable failed', 0x0D, 0x0A, 0
 m_disk     db 'disk read error', 0x0D, 0x0A, 0
+m_geo      db 'disk dl=', 0
+m_geospt   db ' spt=', 0
+m_geoheads db ' heads=', 0
+m_edd_fail db '[loader] EDD fail lba=', 0
+m_chs_fail db '[loader] CHS fail lba=', 0
+m_dbg_cnt  db ' cnt=', 0
+m_dbg_ah   db ' ah=', 0
+m_dbg_seg  db ' seg=', 0
+m_dbg_chs  db ' c/h/s=', 0
+m_dbg_dap  db ' dap=', 0
+m_dptsect  db '[loader] dpt sectors=', 0
+m_ebda     db '[loader] ebda=', 0
+m_dbg_slash db '/', 0
+m_crlf     db 0x0D, 0x0A, 0
 
 %include "serial16.inc"
+%include "hex16.inc"
 
 times (8 * 512) - ($ - $$) db 0

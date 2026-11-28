@@ -21,6 +21,7 @@ typedef struct {
 } __attribute__((packed)) tss64_t;
 
 static tss64_t tss;
+static u8 g_irq_stack[16384] __attribute__((aligned(16)));
 
 /* GDT：null / kcode / kdata / ucode / udata / TSS(lo,hi) */
 static struct {
@@ -41,6 +42,10 @@ static struct {
 void tss_set_rsp0(u64 rsp0) { tss.rsp0 = rsp0; }
 u64 tss_rsp0(void) { return tss.rsp0; }
 u16 tss_iomap_base(void) { return tss.iomap_base; }
+
+/* AP 跳板（0x8000 的汇编）用它加载与 BSP 相同的 GDT：
+ * 返回 10 字节 GDTR 伪描述符的地址。 */
+u64 gdt_desc_addr(void) { return (u64)(u64)&gdtr; }
 
 static void reload_segments(void)
 {
@@ -71,7 +76,7 @@ void gdt_init(void)
 
     for (u32 i = 0; i < sizeof(tss); i++) ((u8 *)&tss)[i] = 0;
     tss.iomap_base = (u16)sizeof(tss);
-    tss.rsp0 = 0x90000;
+    tss.rsp0 = (u64)(u64)(g_irq_stack + sizeof(g_irq_stack));
 
     u64 base = (u64)(u64)&tss;
     u64 lo = (u64)(sizeof(tss) - 1) & 0xFFFFull;

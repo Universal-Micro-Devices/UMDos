@@ -13,6 +13,7 @@
 #include "sha3.h"
 #include "io.h"
 #include "acpi.h"
+#include "version.h"
 
 #define FS_ADDR   0x80000u
 
@@ -51,6 +52,7 @@ static int ui_state;              /* 0=桌面 1=文件管理器 2=编辑器 3=�
 static int sel_index;
 static int btn_prev;
 static const char *fm_msg;        /* 文件管理器工具栏右侧的提示 */
+static int about_open;            /* P19：桌面 About 模态对话框 */
 
 static char user_buf[24], pass_buf[24];
 static int user_len, pass_len, focus;
@@ -59,7 +61,7 @@ static u32 flash_tick;
 
 /* 光标 */
 static int cur_x, cur_y;
-static u32 cur_save[8 * 14];
+static u32 cur_save[9 * 15];   /* 箭头 + 1px 黑边 */
 static int cur_visible;
 
 static const u8 cursor_shape[8] = { 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF };
@@ -97,25 +99,25 @@ static void rtc_hms(u32 *h, u32 *m, u32 *s)
 static void cursor_erase(void)
 {
     if (!cur_visible) return;
-    for (int y = 0; y < 14; y++)
-        for (int x = 0; x < 8; x++)
-            gfx_pixel(cur_x + x, cur_y + y, cur_save[y * 8 + x]);
+    for (int y = 0; y < 15; y++)
+        for (int x = 0; x < 9; x++)
+            gfx_pixel(cur_x + x, cur_y + y, cur_save[y * 9 + x]);
     cur_visible = 0;
 }
 
 static void cursor_draw(void)
 {
     if (cur_visible) return;
-    for (int y = 0; y < 14; y++)
-        for (int x = 0; x < 8; x++)
-            cur_save[y * 8 + x] = 0;
-    /* 保存背景 */
+    for (int y = 0; y < 15; y++)
+        for (int x = 0; x < 9; x++)
+            cur_save[y * 9 + x] = 0;
+    /* 保存背景（含 1px 黑边） */
     volatile u32 *fb = (volatile u32 *)(u64)g_bi->fb_base_lo;
-    for (int y = 0; y < 14; y++) {
-        for (int x = 0; x < 8; x++) {
+    for (int y = 0; y < 15; y++) {
+        for (int x = 0; x < 9; x++) {
             int px = cur_x + x, py = cur_y + y;
             if (px >= 0 && py >= 0 && (u32)px < gfx_width() && (u32)py < gfx_height())
-                cur_save[y * 8 + x] = fb[(u64)py * g_bi->fb_stride + (u32)px];
+                cur_save[y * 9 + x] = fb[(u64)py * g_bi->fb_stride + (u32)px];
         }
     }
     /* 画箭头（先黑边后白色） */
@@ -139,8 +141,8 @@ static void cursor_move(int dx, int dy)
     cur_y -= dy;                    /* PS/2：正 Y 向上 */
     if (cur_x < 0) cur_x = 0;
     if (cur_y < 0) cur_y = 0;
-    if (cur_x > (int)gfx_width() - 9) cur_x = (int)gfx_width() - 9;
-    if (cur_y > (int)gfx_height() - 15) cur_y = (int)gfx_height() - 15;
+    if (cur_x > (int)gfx_width() - 10) cur_x = (int)gfx_width() - 10;
+    if (cur_y > (int)gfx_height() - 16) cur_y = (int)gfx_height() - 16;
     cursor_draw();
 }
 
@@ -232,9 +234,9 @@ static void splash_static(void)
     /* 官方 logo */
     draw_umd_logo(lx, ly, 4);
 
-    /* 产品名 */
+    /* 产品名与版本（版本来自 version.h） */
     gfx_text(lx + 154, ly + 4, "UMDos", 0x00191029u, 7);
-    gfx_text(lx + 156, ly + 104, "2.6 Professional", 0x00323A46u, 3);
+    gfx_text(lx + 156, ly + 104, UMDOS_VERSION_LINE, 0x00323A46u, 2);
     gfx_text(lx + 158, ly + 152, "Built on UMDos Technology", 0x00707880u, 1);
 
     /* 底部蓝条 */
@@ -424,7 +426,7 @@ static void draw_login(void)
     /* 底部标识与电源图标 */
     int bl = (int)w / 2 - 62;
     draw_umd_logo(bl, (int)h - 46, 1);
-    gfx_text(bl + 36, (int)h - 32, "UMDos 2.6", 0x00A8B4C8u, 1);
+    gfx_text(bl + 36, (int)h - 32, UMDOS_VERSION_LINE, 0x00A8B4C8u, 1);
     fill_circle(36, (int)h - 42, 15, 0x00D8DEE8u);
     fill_circle(36, (int)h - 42, 11, 0x000F1F38u);
     gfx_vline(36, (int)h - 52, 12, 0x00D8DEE8u);
@@ -447,6 +449,7 @@ int ui_login(const bootinfo_t *bi)
     login_msg = NULL;
     cur_x = (int)gfx_width() / 2;
     cur_y = (int)gfx_height() / 2;
+    cur_visible = 0;                /* 整屏重画，旧光标背景已失效 */
     draw_login();
     cursor_draw();
     DBG(0x20);
@@ -615,31 +618,69 @@ static void draw_dir_icon(int x, int y)
 }
 
 /* classic taskbar: Start + task buttons + clock tray */
-static void draw_taskbar(void)
+/* ---------------- Kali 风格：左侧竖排 Dock + 顶部状态栏 ---------------- */
+#define DOCK_W 76
+#define TOP_H  24
+
+static void draw_dock(void)
 {
-    u32 w = gfx_width(), h = gfx_height();
-    int y = (int)h - 30;
-    gfx_rect(0, y, (int)w, 30, C_PANEL);
-    gfx_hline(0, y, (int)w, C_WHITE);
+    u32 h = gfx_height();
+    gfx_rect(0, TOP_H, DOCK_W, (int)h - TOP_H, 0x00101E33u);
+    gfx_vline(DOCK_W - 1, TOP_H, (int)h - TOP_H, 0x002A4A72u);
 
-    int sopen = start_open;
-    gfx_bevel_down(3, y + 3, 56, 24, C_PANEL);          /* Start pressed look when open */
-    if (!sopen) gfx_bevel_up(3, y + 3, 56, 24, C_PANEL);
-    draw_umd_logo_size(7, y + 6, 18);
-    gfx_text(30, y + 9, "Start", C_TEXT, 1);
+    /* Files */
+    icon_pc(22, TOP_H + 8);
+    gfx_text(20, TOP_H + 42, "Files", 0x00C8D8F0u, 1);
 
-    int bx = 70;
-    for (int k = 0; k < nz; k++) {
-        uwnd *w2 = &wins[zorder[k]];
+    /* Terminal */
+    icon_cmd(22, TOP_H + 70);
+    gfx_text(8, TOP_H + 104, "Terminal", 0x00C8D8F0u, 1);
+
+    /* Text editor */
+    gfx_rect(24, TOP_H + 132, 26, 32, 0x00F0F0F0u);
+    gfx_frame(24, TOP_H + 132, 26, 32, 0x00405060u);
+    for (int i = 0; i < 5; i++)
+        gfx_hline(28, TOP_H + 138 + i * 5, 18, 0x006080A0u);
+    gfx_text(18, TOP_H + 166, "Editor", 0x00C8D8F0u, 1);
+
+    /* About */
+    gfx_round_rect(24, TOP_H + 194, 26, 26, 0x003A6AA0u, 0x0060A0D0u);
+    gfx_text(34, TOP_H + 198, "i", 0x00FFFFFFu, 2);
+    gfx_text(20, TOP_H + 228, "About", 0x00C8D8F0u, 1);
+
+    /* 运行中的窗口 */
+    int y = TOP_H + 258;
+    for (int k = 0; k < nz && y + 40 < (int)h; k++) {
+        uwnd *w = &wins[zorder[k]];
         int hot = (wfocus == zorder[k]);
-        gfx_bevel_down(bx, y + 3, 150, 24, hot ? 0x00D0D0D0u : C_PANEL);
-        const char *t = (w2->type == WT_FM) ? "File Manager" : w2->name;
-        gfx_text(bx + 6, y + 9, t, C_TEXT, 1);
-        bx += 156;
+        gfx_rect(6, y, DOCK_W - 12, 38, hot ? 0x00305A8Cu : 0x001A2E4Au);
+        gfx_frame(6, y, DOCK_W - 12, 38, 0x002A4A72u);
+        const char *t = (w->type == WT_FM) ? "Files" : (w->name[0] ? w->name : "Editor");
+        char buf[10];
+        int n = 0;
+        while (t[n] && n < 9) { buf[n] = t[n]; n++; }
+        buf[n] = 0;
+        gfx_text(14, y + 13, buf, 0x00E0ECFFu, 1);
+        y += 44;
     }
+}
 
-    /* tray clock */
-    gfx_bevel_down((int)w - 78, y + 3, 74, 24, C_PANEL);
+static void draw_topbar(void)
+{
+    u32 w = gfx_width();
+    gfx_rect(0, 0, (int)w, TOP_H, 0x000B1526u);
+    gfx_hline(0, TOP_H - 1, (int)w, 0x002A4A72u);
+    gfx_text(8, 7, "UMDos", 0x00E0ECFFu, 1);
+    gfx_text(64, 7, "Applications", 0x00A8B8D0u, 1);
+    gfx_text(172, 7, "Places", 0x00A8B8D0u, 1);
+    gfx_text(232, 7, "System", 0x00A8B8D0u, 1);
+
+    /* 右侧状态：网络/音量/电源 + 时钟 */
+    int rx = (int)w - 150;
+    gfx_rect(rx, 8, 10, 8, 0x0050C080u);
+    gfx_rect(rx + 18, 7, 8, 10, 0x00C0C8D8u);
+    gfx_rect(rx + 34, 6, 10, 12, 0x00C0C8D8u);
+    gfx_text(rx + 52, 7, "NET", 0x0080C0A0u, 1);
     u32 hh, mm, ss;
     rtc_hms(&hh, &mm, &ss);
     char t[8];
@@ -647,7 +688,7 @@ static void draw_taskbar(void)
     *p++ = ':';
     p = itou(mm, p, 10, 2);
     *p = 0;
-    gfx_text((int)w - 66, y + 9, t, C_TEXT, 1);
+    gfx_text((int)w - 54, 7, t, 0x00E0ECFFu, 1);
 }
 
 /* classic Start menu with Programs fly-out */
@@ -655,7 +696,7 @@ static void draw_start_menu(void)
 {
     int w = gfx_width(), h = gfx_height();
     int mw = 176, mh = 8 + 7 * 22 + 6 + 2 * 22;
-    int mx = 2, my = (int)h - 30 - mh;
+    int mx = DOCK_W + 2, my = TOP_H + 2;
     gfx_bevel_up(mx, my, mw, mh, C_PANEL);
     gfx_hline(mx + 2, my + 2, mw - 4, C_WHITE);
 
@@ -1411,18 +1452,21 @@ static void draw_ed(uwnd *w)
 static void draw_desktop_bg(void)
 {
     u32 w = gfx_width(), h = gfx_height();
-    gfx_gradient(0, 0, (int)w, (int)h - 30, 0x00108787u, 0x000A6464u);
+    /* 蓝色渐变壁纸 + 斜向纹理（Kali 风格） */
+    gfx_gradient(0, TOP_H, (int)w, (int)h - TOP_H, 0x001B3E6Eu, 0x000A1830u);
+    for (int i = -(int)h; i < (int)w; i += 64) {
+        for (int y = TOP_H; y < (int)h; y += 4) {
+            int x = i + (y - TOP_H) * 2;
+            if (x >= 0 && x < (int)w)
+                gfx_hline(x, y, 2, 0x00173355u);
+        }
+    }
+    /* 水印 logo */
+    if ((int)w > 400)
+        draw_umd_logo_size((int)w / 2 - 60, (int)h / 2 - 80, 120);
 
-    icon_pc(ICON_X, ICON_Y);
-    icon_label(ICON_X + 16, ICON_Y + 36, "My");
-    icon_label(ICON_X + 16, ICON_Y + 48, "Computer");
-    icon_cmd(ICON_X, ICON_Y + 70);
-    icon_label(ICON_X + 16, ICON_Y + 106, "Command");
-    icon_label(ICON_X + 16, ICON_Y + 118, "Prompt");
-    icon_bin(ICON_X, ICON_Y + 140);
-    icon_label(ICON_X + 16, ICON_Y + 176, "Recycle Bin");
-
-    draw_taskbar();
+    draw_dock();
+    draw_topbar();
     if (start_open) draw_start_menu();
 }
 
@@ -1463,6 +1507,32 @@ static void draw_dialog(void)
         gfx_text(px + 20, py + 98, "Enter = OK   Esc = Cancel   (end with \\ for folder)",
                  C_TEXT_DIM, 1);
     gfx_text(px + 20, py + 126, "e.g. TEST.TXT  or  NEWDIR\\", C_TEXT_DIM, 1);
+}
+
+/* P19：桌面“关于”模态对话框。版本字符串来自 version.h（构建注入）。 */
+static void draw_about(void)
+{
+    u32 w = gfx_width(), h = gfx_height();
+    int pw = 460, ph = 218;
+    int px = ((int)w - pw) / 2;
+    int py = ((int)h - ph) / 2;
+
+    gfx_round_rect(px, py, pw, ph, C_PANEL, C_PANEL_DARK);
+    gfx_rect(px + 2, py + 2, pw - 4, 38, C_TITLE);
+    gfx_text(px + 14, py + 9, "About UMDos", C_WHITE, 2);
+    gfx_text(px + pw - 28, py + 9, "X", C_WHITE, 2);
+
+    draw_umd_logo_size(px + 22, py + 60, 56);
+
+    int tx = px + 96;
+    gfx_text(tx, py + 58, UMDOS_VERSION_LINE, C_TEXT, 2);
+    gfx_text(tx, py + 86, "64-bit x86_64 kernel", C_TEXT_DIM, 1);
+    gfx_text(tx, py + 106, "procfs: cpuinfo meminfo uptime version ps", C_TEXT_DIM, 1);
+    gfx_text(tx, py + 126, "Version injected at build time from VERSION", C_TEXT_DIM, 1);
+
+    gfx_hline(px + 12, py + 164, pw - 24, C_PANEL_DARK);
+    gfx_text(px + 22, py + 176, UMDOS_PRODUCT " " UMDOS_VERSION, C_TEXT, 1);
+    gfx_text(px + pw - 204, py + 176, "Click anywhere to close", C_TEXT_DIM, 1);
 }
 
 /* ---------------- 重绘 ---------------- */
@@ -1522,6 +1592,13 @@ static void draw_menus(void)
     }
 }
 
+static void open_about(void)
+{
+    start_open = start_sub = 0;
+    about_open = 1;
+    redraw();
+}
+
 static void open_readme(void)
 {
     u32 saved = fs_dir();
@@ -1541,6 +1618,7 @@ static void redraw(void)
     draw_windows();
     if (dlg_open) draw_dialog();
     draw_menus();
+    if (about_open) draw_about();
     cursor_draw();
 }
 
@@ -1730,6 +1808,13 @@ static void panic_demo(void)
 
 static void handle_key(int k)
 {
+    if (about_open) {
+        if (k == KEY_ESC || k == KEY_ENTER) {
+            about_open = 0;
+            redraw();
+        }
+        return;
+    }
     if (k == KEY_ESC && key_ctrl) { start_open = !start_open; start_sub = 0; redraw(); return; }
     if (key_ctrl && (k == 'm' || k == 'M')) {
         if (wfocus >= 0 && wins[wfocus].open) { menu_win = wfocus; menu_idx = 0; redraw(); }
@@ -1876,16 +1961,24 @@ static void handle_click(void)
     u32 h = gfx_height();
     int mh = 8 + 7 * 22 + 6 + 2 * 22;
 
+    /* P19：About 对话框是模态的，点击任意位置关闭 */
+    if (about_open) {
+        about_open = 0;
+        redraw();
+        return;
+    }
+
     /* Start menu first */
     if (start_open) {
-        int mx = 2, my = (int)h - 30 - mh;
+        int mx = DOCK_W + 2, my = TOP_H + 2;
         if (start_sub == 1 && cur_x >= mx + 176 && cur_x < mx + 176 + 168 &&
             cur_y >= my + 4 && cur_y < my + 4 + 5 * 22) {
             int idx = (cur_y - (my + 4)) / 22;
             start_open = start_sub = 0;
             if (idx == 0) { win_open_fm(); redraw(); return; }
             if (idx == 1) { term_run(); redraw(); return; }
-            if (idx == 2 || idx == 4) { open_readme(); return; }
+            if (idx == 2) { open_readme(); return; }
+            if (idx == 4) { open_about(); return; }
             redraw();
             return;
         }
@@ -1902,19 +1995,43 @@ static void handle_click(void)
         redraw();
     }
 
-    /* taskbar */
-    if (cur_y >= (int)h - 30) {
-        if (cur_x >= 3 && cur_x < 59) {
-            start_open = !start_open;
-            start_sub = 0;
-            redraw();
+    /* 顶部状态栏：点击 UMDos/Applications 打开开始菜单 */
+    if (cur_y < TOP_H) {
+        start_open = !start_open;
+        start_sub = 0;
+        redraw();
+        return;
+    }
+
+    /* 左侧 Dock */
+    if (cur_x < DOCK_W && cur_y >= TOP_H) {
+        if (cur_y < 84) {
+            if (win_open_fm() >= 0) { redraw(); DBG(0x31); }
             return;
         }
-        for (int k = 0; k < nz; k++) {
-            if (in_rect(cur_x, cur_y, 70 + k * 156, (int)h - 27, 150, 24)) {
-                raise_win(zorder[k]);
-                redraw();
-                return;
+        if (cur_y < 144) {
+            term_run();
+            redraw();
+            DBG(0x32);
+            return;
+        }
+        if (cur_y < 204) {
+            open_readme();
+            return;
+        }
+        if (cur_y < 264) {
+            open_about();
+            return;
+        }
+        {
+            int y = TOP_H + 258;
+            for (int k = 0; k < nz; k++) {
+                if (cur_y >= y && cur_y < y + 38) {
+                    raise_win(zorder[k]);
+                    redraw();
+                    return;
+                }
+                y += 44;
             }
         }
         return;
@@ -1945,7 +2062,7 @@ static void handle_click(void)
                 case MA_CUT: ed_cut(mw2); break;
                 case MA_PASTE: ed_paste(mw2); break;
                 case MA_SELALL: ed_select_all(mw2); break;
-                case MA_ABOUT: fm_msg = "UMDos 64-bit"; break;
+                case MA_ABOUT: about_open = 1; fm_msg = "About UMDos"; break;
                 default: break;
                 }
                 redraw();
@@ -1959,13 +2076,6 @@ static void handle_click(void)
 
     int wi = win_at(cur_x, cur_y);
     if (wi < 0) {
-        if (in_rect(cur_x, cur_y, ICON_X - 16, ICON_Y - 8, 72, 66)) {
-            if (win_open_fm() >= 0) { redraw(); DBG(0x31); }
-        } else if (in_rect(cur_x, cur_y, ICON_X - 16, ICON_Y + 56, 72, 72)) {
-            term_run();
-            redraw();
-            DBG(0x32);
-        }
         return;
     }
 
@@ -2080,7 +2190,7 @@ static void ui_lock_screen(void)
         q = itou(day, q, 10, 0);
         *q = 0;
         gfx_text(64, (int)h - 170, db, 0x00B8C4D8u, 2);
-        gfx_text(64, (int)h - 128, "UMDos 2.6  -  Locked", 0x008E9AACu, 2);
+        gfx_text(64, (int)h - 128, UMDOS_VERSION_LINE "  -  Locked", 0x008E9AACu, 2);
 
         gfx_text(40, 40, "Press Enter to unlock", 0x00A8B4C8u, 1);
 
@@ -2130,11 +2240,13 @@ void ui_desktop(const bootinfo_t *bi)
     nz = 0;
     wfocus = -1;
     dlg_open = 0;
+    about_open = 0;
     btn_prev = 0;
     fm_msg = NULL;
     for (int i = 0; i < MAX_WIN; i++) wins[i].open = 0;
     cur_x = (int)gfx_width() / 2;
     cur_y = (int)gfx_height() / 2;
+    cur_visible = 0;                 /* 登录页可能留下光标；进入桌面前丢弃旧背景 */
 
     draw_desktop_bg();
     cursor_draw();

@@ -27,7 +27,7 @@ _start:
     xor eax, eax
     rep stosb                       ; 64 位下 rep stosb 用 RDI，ES 忽略
 
-    mov rsp, 0x90000
+    mov rsp, 0x7F000
     mov rdi, r15
     call kmain
 

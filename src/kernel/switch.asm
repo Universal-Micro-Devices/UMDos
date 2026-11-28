@@ -57,4 +57,5 @@ user_leave_to_kernel:
     mov ds, ax
     mov es, ax
     mov rsp, [rel user_kernel_rsp]
+    sti                          ; int 0x80 中断门会清 IF，返回内核前必须恢复
     ret

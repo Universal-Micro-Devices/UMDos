@@ -54,10 +54,17 @@ static inline void serial_putc(char c)
     outb(0x3F8, (uint8_t)c);
 }
 
+/* 串口是多核共享资源：整行输出加锁，避免 BSP/AP 的日志互相插字符。
+ * 实现见 libk.c（单核时就是一把没竞争的锁，开销可忽略）。 */
+void serial_lock(void);
+void serial_unlock(void);
+
 static inline void serial_puts(const char *s)
 {
+    serial_lock();
     while (*s)
         serial_putc(*s++);
+    serial_unlock();
 }
 
 static inline uint64_t rdtsc(void)
@@ -76,5 +83,6 @@ int strncmp(const char *a, const char *b, size_t n);
 void strcpy_s(char *dst, size_t cap, const char *src);
 
 char *itou(uint64_t v, char *buf, int base, int width);
+char *kputs(char *dst, const char *src);   /* 行拼接，便于整行加锁输出 */
 
 #endif

@@ -33,6 +33,10 @@ int brk(void *addr) { return (int)syscall3(SYS_brk, (long)addr, 0, 0); }
 int open(const char *path, int flags) { return (int)syscall3(SYS_open, (long)path, flags, 0); }
 int read(int fd, void *buf, u64 len) { return (int)syscall3(SYS_read, fd, (long)buf, (long)len); }
 int close(int fd) { return (int)syscall3(SYS_close, fd, 0, 0); }
+int audio_write(const void *buf, u64 len)
+{
+    return (int)syscall3(SYS_audio_write, (long)buf, (long)len, 0);
+}
 
 /* 简单竞技场分配器：演示够用，free 暂不回收（README 已注明） */
 static char arena[16384];
@@ -66,8 +70,14 @@ u64 strlen(const char *s)
 /* ELF 入口 */
 int main(void);
 
-void _start(void) __attribute__((section(".text._start")));
+void _start(void) __attribute__((naked, noreturn, section(".text._start")));
 void _start(void)
 {
-    exit(main());
+    __asm__ volatile(
+        "xor %rbp, %rbp\n"
+        "and $-16, %rsp\n"
+        "call main\n"
+        "mov %eax, %edi\n"
+        "call exit\n"
+        "hlt\n");
 }

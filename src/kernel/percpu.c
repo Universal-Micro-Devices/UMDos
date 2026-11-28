@@ -48,12 +48,31 @@ int percpu_init(void)
     return 0;
 }
 
+/* AP 由 BSP 在发 SIPI 前登记：apic_id 必须先用 BSP 从 MADT 取到的值填上，
+ * AP 一进来 cpu_self() 就能凭 CPUID 找到自己的槽位（而不是落到 BSP 槽）。 */
+void percpu_boot_ap(u32 index, u32 apic_id, u64 stack_top)
+{
+    if (index == 0 || index >= MAX_CPUS) return;
+    g_cpus[index].index = index;
+    g_cpus[index].apic_id = apic_id;
+    g_cpus[index].stack_top = stack_top;
+    g_cpus[index].online = 0;
+    g_cpus[index].ticks = 0;
+    if ((int)index + 1 > g_ncpu) g_ncpu = (int)index + 1;
+}
+
 cpu_t *cpu_self(void)
 {
     u32 id = cpu_id();
-    for (int i = 0; i < g_ncpu; i++)
+    for (int i = 0; i < MAX_CPUS; i++)
         if (g_cpus[i].online && g_cpus[i].apic_id == id) return &g_cpus[i];
     return &g_cpus[0];
+}
+
+u32 cpu_index(void)
+{
+    cpu_t *c = cpu_self();
+    return c ? c->index : 0;
 }
 
 cpu_t *cpu_by_apic(u32 apic_id)

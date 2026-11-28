@@ -11,6 +11,7 @@
 #include "mem.h"
 #include "auth.h"
 #include "acpi.h"
+#include "pkg.h"
 
 static char g_cwd[64] = "/";
 
@@ -123,6 +124,11 @@ static void abs_path(const char *arg, char *out, u32 cap)
     }
 }
 
+void sh_abs_path(const char *arg, char *out, u32 cap)
+{
+    abs_path(arg, out, cap);
+}
+
 static void cmd_ls(const char *arg)
 {
     char path[64];
@@ -232,7 +238,9 @@ int sh_exec_line(const char *line)
     while (*r2 == ' ') r2++;
 
     if (scmp(cmd, "help") == 0) {
-        term_puts("commands: help ls cd pwd cat echo mkdir rm cp mv ps whoami free reboot exit\n");
+        term_puts("commands: help ls cd pwd cat echo mkdir rm cp mv ps whoami free pkg reboot exit\n");
+    } else if (scmp(cmd, "pkg") == 0) {
+        pkg_shell(rest);
     } else if (scmp(cmd, "ls") == 0) {
         cmd_ls(rest);
     } else if (scmp(cmd, "cd") == 0) {
@@ -272,13 +280,13 @@ int sh_exec_line(const char *line)
         if (vfs_unlink(path) == 0) term_puts("mv: ok\n");
     } else if (scmp(cmd, "ps") == 0) {
         char buf[384];
-        proc_format_tasks(buf, sizeof(buf));
+        proc_format_ps(buf, sizeof(buf));
         term_puts(buf);
     } else if (scmp(cmd, "whoami") == 0) {
         term_puts(auth_name());
         term_puts(vfs_role() == 1 ? " (administrator)\n" : " (user)\n");
     } else if (scmp(cmd, "free") == 0) {
-        char buf[192];
+        char buf[384];
         proc_format_meminfo(buf, sizeof(buf));
         term_puts(buf);
     } else if (scmp(cmd, "reboot") == 0) {

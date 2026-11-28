@@ -42,6 +42,11 @@ void input_init(void);
 int  input_poll(input_event *ev);
 int  input_shift_down(void);
 
+/* USB HID boot 报告入口（实现见 input.c，调用者 usb_uhci.c）：
+ * 键盘 usage/pressed 翻成 PS/2 set-1 扫描码；鼠标拼成 PS/2 3 字节包。 */
+void usb_kbd_push(u8 usage, int pressed);
+void usb_mouse_push(u8 buttons, int dx, int dy);
+
 /* P3：中断路径入口 */
 void kbd_irq_push(u8 scancode);
 void mouse_irq_push(u8 byte);

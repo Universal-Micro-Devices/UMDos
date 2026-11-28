@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import reprobuild  # noqa: E402  （tools 在 sys.path 之后才能导入）
 INST = os.path.join(ROOT, "installer")
 ISRC = os.path.join(INST, "src")
 BIN = os.path.join(ROOT, "bin", "installer")
@@ -144,16 +146,18 @@ def build_iso(version, img_path, img_bytes, out_dir):
         README_ON_ISO % (version, version))
 
     iso_path = os.path.join(out_dir, "UMDos installer %s.iso" % version)
-    iso = pycdlib.PyCdlib()
-    iso.new(interchange_level=1, sys_ident="UMDOS", vol_ident="UMDOSINST",
-            vol_set_ident=" ", pub_ident_str="UMDOS", preparer_ident_str="UMDOS",
-            app_ident_str="UMDOS INSTALLER CD")
-    iso.add_file(readme, iso_path="/README.TXT;1")
-    iso.add_file(img_path, iso_path="/INSTALL.IMG;1")
-    iso.add_eltorito("/INSTALL.IMG;1", bootcatfile="/BOOT.CAT;1",
-                     media_name="floppy", boot_load_size=2880, platform_id=0)
-    iso.write(iso_path)
-    iso.close()
+    # pycdlib 默认把“现在”写进卷描述符/目录记录；固定为 2026-01-01 UTC。
+    with reprobuild.fixed_iso_time():
+        iso = pycdlib.PyCdlib()
+        iso.new(interchange_level=1, sys_ident="UMDOS", vol_ident="UMDOSINST",
+                vol_set_ident=" ", pub_ident_str="UMDOS", preparer_ident_str="UMDOS",
+                app_ident_str="UMDOS INSTALLER CD")
+        iso.add_file(readme, iso_path="/README.TXT;1")
+        iso.add_file(img_path, iso_path="/INSTALL.IMG;1")
+        iso.add_eltorito("/INSTALL.IMG;1", bootcatfile="/BOOT.CAT;1",
+                         media_name="floppy", boot_load_size=2880, platform_id=0)
+        iso.write(iso_path)
+        iso.close()
 
     data = open(iso_path, "rb").read()
     print("  %s: %d bytes sha256=%s" % (os.path.basename(iso_path), len(data),

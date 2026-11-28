@@ -248,19 +248,19 @@ int vmm_map_page(u64 va, u64 pa, u64 flags)
     if (!(pml4[i4] & 1)) {
         void *t = pmm_alloc();
         if (!t) return -1;
-        pml4[i4] = (u64)t | 3;
+        pml4[i4] = (u64)t | 7;      /* P|W|U：用户窗口必须逐级可访问 */
     }
     u64 *pdpt = table_at(pml4[i4] & ~0xFFFull);
     if (!(pdpt[i3] & 1)) {
         void *t = pmm_alloc();
         if (!t) return -1;
-        pdpt[i3] = (u64)t | 3;
+        pdpt[i3] = (u64)t | 7;
     }
     u64 *pd = table_at(pdpt[i3] & ~0xFFFull);
     if (!(pd[i2] & 1)) {
         void *t = pmm_alloc();
         if (!t) return -1;
-        pd[i2] = (u64)t | 3;
+        pd[i2] = (u64)t | 7;
     } else if (pd[i2] & 0x80) {
         return -2;                       /* 已是 2MB 大页，本实现不拆分 */
     }

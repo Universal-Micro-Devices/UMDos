@@ -11,6 +11,7 @@
 #include "user.h"
 #include "vfs.h"
 #include "proc.h"
+#include "audio.h"
 
 #define USER_LIMIT (USER_BASE + 0x20000000ull)
 
@@ -23,6 +24,18 @@ static int user_ptr_ok(u64 p, u64 len)
     if (p < USER_BASE) return 0;
     if (p + len < p) return 0;
     return (p + len) <= USER_LIMIT;
+}
+
+/* P21：audio_write(buf, len) —— 原始 PCM（S16 立体声 48kHz）。
+ * 内核直接读用户页（与 write 相同的“上界检查 + 内核态访问”约定），
+ * 拷进内核 DMA 缓冲后阻塞播放；无设备返回 -1，用户态可静默回退。 */
+long sys_audio_write(u64 ubuf, u64 len)
+{
+    if (!len) return 0;
+    if (len > 4ull * 1024 * 1024) return -1;
+    if (!user_ptr_ok(ubuf, len)) return -1;
+    if (!audio_present()) return -1;
+    return audio_write_pcm((const void *)(u64)ubuf, (u32)len);
 }
 
 void syscall_dispatch(u64 *regs)
@@ -101,6 +114,9 @@ void syscall_dispatch(u64 *regs)
         break;
     case SYS_getppid:
         ret = proc_current() ? (long)proc_current()->ppid : -1;
+        break;
+    case SYS_audio_write:
+        ret = sys_audio_write(a1, a2);
         break;
     case SYS_exec:
         ret = -1;               /* 从 VFS 加载可执行文件留到 P11 */

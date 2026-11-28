@@ -35,8 +35,11 @@ typedef struct {
 } __attribute__((packed)) elf64_phdr;
 
 static int g_exit;
+static int g_ring3 = 1;
 
 int user_last_exit(void) { return g_exit; }
+void user_set_ring3(int enabled) { g_ring3 = enabled ? 1 : 0; }
+int  user_ring3_enabled(void) { return g_ring3; }
 
 static int elf_load(const u8 *data, u32 len, u64 *entry)
 {
@@ -55,8 +58,10 @@ static int elf_load(const u8 *data, u32 len, u64 *entry)
         u64 start = ph->p_vaddr & ~0xFFFull;
         u64 end = (ph->p_vaddr + ph->p_memsz + 0xFFF) & ~0xFFFull;
         for (u64 va = start; va < end; va += 4096) {
+            if (vmm_is_mapped(va)) continue;      /* 多个段共享同一页时不能重复映射 */
             void *pa = pmm_alloc();
             if (!pa) return -2;
+            for (int k = 0; k < 4096; k++) ((u8 *)pa)[k] = 0;
             if (vmm_map_page(va, (u64)pa, 0x07) != 0) return -3;
         }
         /* 文件内容拷进用户地址（页表已就绪，内核可直接写用户虚拟地址） */
@@ -82,6 +87,7 @@ int user_run(const void *elf, u32 len, u32 *entry_out, u32 *rsp_out)
     u64 stack_top = USER_BASE + 0x00200000ull;
     for (int i = 0; i < USER_STACK_PAGES; i++) {
         u64 va = stack_top - (u64)(i + 1) * 4096ull;
+        if (vmm_is_mapped(va)) continue;     /* 重复启动应用时不要再映射/泄漏一页 */
         void *pa = pmm_alloc();
         if (!pa) return -4;
         if (vmm_map_page(va, (u64)pa, 0x07) != 0) return -5;
@@ -97,13 +103,69 @@ int user_run(const void *elf, u32 len, u32 *entry_out, u32 *rsp_out)
     serial_puts(b);
     serial_puts("\n");
 
+
     if (entry_out) *entry_out = (u32)entry;
     if (rsp_out) *rsp_out = (u32)ustack;
 
-    tss_set_rsp0(0x90000);          /* 进入内核态时切到主栈 */
     g_exit = 0;
-    user_enter(entry, ustack);      /* 不返回；exit 时经 user_leave_to_kernel 回来 */
+    /* 用内联 asm 发一个真正的 call：保证栈顶是返回地址，SYS_exit 的
+     * user_leave_to_kernel 才能 ret 回 user_run（直接调用会被尾调用优化掉）。 */
+    __asm__ volatile("call user_enter" : : "D"(entry), "S"(ustack) : "memory");
     return g_exit;
+}
+
+/* P20：从 VFS 读取 ELF64 并运行。走和启动时相同的 user_run 路径；
+ * 没有 GDT/IDT 的 Unicorn 模拟器里 user_ring3_enabled()==0，此时用
+ * user_selftest() 完成“读文件 + 解析 + 映射 + 校验”验证。 */
+int user_run_file(const char *path, u32 *entry_out, u32 *rsp_out)
+{
+    if (!path || !*path) return -10;
+    int fd = vfs_open(path, VFS_O_RDONLY);
+    if (fd < 0) {
+        serial_puts("[kernel] user: cannot open ELF from VFS\n");
+        return -10;
+    }
+    int size = vfs_size(fd);
+    if (size <= 0 || size > 64 * 1024) {
+        vfs_close(fd);
+        serial_puts("[kernel] user: bad ELF size from VFS\n");
+        return -11;
+    }
+    u8 *buf = (u8 *)kmalloc((u64)size);
+    if (!buf) {
+        vfs_close(fd);
+        return -13;
+    }
+    int off = 0;
+    while (off < size) {
+        int n = vfs_read(fd, buf + off, (u32)(size - off));
+        if (n <= 0) break;
+        off += n;
+    }
+    vfs_close(fd);
+    if (off != size) {
+        kfree(buf);
+        serial_puts("[kernel] user: short read of ELF from VFS\n");
+        return -12;
+    }
+
+    serial_puts("[kernel] user: loaded ELF from VFS, bytes=");
+    {
+        char nb[16];
+        itou((u64)size, nb, 10, 0);
+        serial_puts(nb);
+    }
+    serial_puts("\n");
+
+    int rc;
+    if (g_ring3) {
+        rc = user_run(buf, (u32)size, entry_out, rsp_out);
+    } else {
+        serial_puts("[kernel] user: ring3 disabled, ELF load selftest\n");
+        rc = user_selftest(buf, (u32)size, entry_out);
+    }
+    kfree(buf);
+    return rc;
 }
 
 /* 自检：Unicorn 没有 GDT/IDT 模型，iretq 的 CPL 切换做不了，
@@ -124,9 +186,24 @@ int user_selftest(const void *elf, u32 len, u32 *entry_out)
         if (vmm_map_page(va, (u64)pa, 0x07) != 0) return -5;
     }
 
-    /* 入口处应该是 ELF 的代码（证明映射与内容拷贝正确） */
-    /* 入口页必须已映射（页表项存在） */
-    int code_ok = vmm_is_mapped(entry);
+    /* 入口页必须已映射，且内容与 ELF 文件一致（防止重叠段把代码页覆盖） */
+    int code_ok = 0;
+    if (vmm_is_mapped(entry)) {
+        const elf64_hdr *h = (const elf64_hdr *)elf;
+        for (u16 i = 0; i < h->e_phnum; i++) {
+            const elf64_phdr *ph = (const elf64_phdr *)((const u8 *)elf + h->e_phoff + (u64)i * h->e_phentsize);
+            if (ph->p_type == 1 && entry >= ph->p_vaddr && entry < ph->p_vaddr + ph->p_filesz) {
+                u64 off = ph->p_offset + (entry - ph->p_vaddr);
+                const u8 *want = (const u8 *)elf + off;
+                const u8 *got = (const u8 *)entry;
+                int same = 1;
+                for (int k = 0; k < 16; k++)
+                    if (got[k] != want[k]) { same = 0; break; }
+                code_ok = same;
+                break;
+            }
+        }
+    }
     serial_puts("[kernel] selftest: entry page mapped=");
     serial_putc((char)('0' + code_ok));
     serial_puts("\n");

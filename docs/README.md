@@ -14,6 +14,27 @@ They are written in Chinese; the code and commit messages are in English.
 | [p15-p16.md](p15-p16.md) | P15 – P16 | ATA PIO, AHCI, PCI |
 | [p17.md](p17.md) | P17 | graphics mode, fonts, desktop UI |
 | [p18.md](p18.md) | P18 | AHCI port reset / retry, multi-disk self-test |
+| [p20.md](p20.md) | P20 | `.umpkg` minimal application packages, `/apps` platform |
+| [p21.md](p21.md) | P21 | AC'97 audio driver, `audio_write` syscall |
+
+Supporting work that landed with the v2.6.112 release:
+
+| Doc | Content |
+|---|---|
+| [usb-uhci.md](usb-uhci.md) | UHCI USB 1.1 host controller, HID boot keyboard/mouse |
+| [uefi-ovmf.md](uefi-ovmf.md) | UEFI path verified under OVMF + QEMU |
+| [ahci-qemu-verify.md](ahci-qemu-verify.md) | AHCI read/write verified on a real QEMU AHCI controller |
+| [real-hw-fixes.md](real-hw-fixes.md) | boot fixes found by running on emulated real hardware |
+| [p20-regression.md](p20-regression.md) | P20 regression record |
+
+Release and acceptance records:
+
+| Doc | Content |
+|---|---|
+| [release-split.md](release-split.md) | how the `base` / `public` release snapshots are derived |
+| [roadmap-status.md](roadmap-status.md) | phase-by-phase status against the roadmap |
+| [verification.md](verification.md) | verification runs and evidence |
+| [test-matrix.md](test-matrix.md) | test matrix: what is covered, on which platform |
 
 Reference material:
 

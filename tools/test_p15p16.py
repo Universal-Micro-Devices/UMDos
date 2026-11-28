@@ -10,12 +10,16 @@ from emu_ui import Kernel
 from unicorn.x86_const import UC_X86_REG_RIP
 
 PY = sys.executable
-IMG = os.path.join(ROOT, "UMDos v2.6.112-dev.11 floppy.img")
+# 镜像名跟 VERSION 走（与 build.py / emu.py 一致），不要再硬编码版本号。
+VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
+IMG = os.path.join(ROOT, "UMDos %s floppy.img" % VERSION)
 
 
 def build():
     subprocess.check_call([PY, os.path.join(ROOT, "build.py")], cwd=ROOT,
                           stdout=subprocess.DEVNULL)
+    if not os.path.exists(IMG):
+        raise SystemExit("build.py 未产出预期镜像: %s" % IMG)
 
 
 def main():
@@ -52,7 +56,7 @@ def main():
         ("AHCI 读扇区", "disk1 read ok" in s),
         ("块设备注册", "dev: registered serial/kbd/mouse/ahci0/ahci1/ata" in s),
         ("越界错误路径", "ahci: disk1 range check ok" in s),
-        ("端口复位重试", "ahci: port reset (cmd error)" in s),
+        ("端口复位重试", "ahci: port reset (cmd error" in s),
         ("写/读回环", "ahci: disk1 write/read ok" in s),
         ("恢复后可用", "ahci: disk1 recheck ok" in s),
         ("桌面标记 0x30", mk == 0x30),

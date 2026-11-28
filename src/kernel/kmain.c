@@ -2,6 +2,7 @@
 #include "bootinfo.h"
 #include "gfx.h"
 #include "input.h"
+#include "version.h"
 #include "fs.h"
 #include "ui.h"
 #include "io.h"
@@ -23,6 +24,9 @@
 #include "percpu.h"
 #include "smp.h"
 #include "ahci.h"
+#include "audio.h"
+#include "pkg.h"
+#include "usb_uhci.h"
 #include "ata.h"
 
 /* 存储初始化：ATA + UMDFS 挂载 + 写回后端。
@@ -47,16 +51,22 @@ static void kthread_demo(void)
 {
     task_t *t = task_current();
     for (int i = 0; i < 2; i++) {
-        serial_puts("[kthread] ");
-        serial_puts(t->name);
-        serial_puts(" running\n");
+        char line[64], *p = line;    /* 整行一次输出：AP 并发打印时不插字符 */
+        p = kputs(p, "[kthread] ");
+        p = kputs(p, t->name);
+        p = kputs(p, " running\n");
+        serial_puts(line);
         for (volatile u64 j = 0; j < 300000; j++)
             ;
         sched_yield();
     }
-    serial_puts("[kthread] ");
-    serial_puts(t->name);
-    serial_puts(" done\n");
+    {
+        char line[64], *p = line;
+        p = kputs(p, "[kthread] ");
+        p = kputs(p, t->name);
+        p = kputs(p, " done\n");
+        serial_puts(line);
+    }
     task_exit(0);
 }
 
@@ -86,6 +96,7 @@ void kmain(bootinfo_t *bi)
     mem_selftest();
 
     input_init();
+    usb_uhci_init();     /* P17: USB 1.1 HID (UHCI) */
 
     /* P7/P8：存储 -> VFS -> 设备注册表，然后用自检验证 */
     storage_init(bi);
@@ -93,27 +104,41 @@ void kmain(bootinfo_t *bi)
     ahci_selftest();
     acpi_init();
     percpu_init();
-    smp_init();
     percpu_selftest();
     smp_selftest();
     fs_selftest();
     dev_init();          /* 先注册设备，VFS 才能把 0/1/2 绑到键盘和串口 */
     vfs_init();
+    pkg_init();          /* P20: scan /apps */
     proc_init();
     vfs_selftest();
     proc_selftest();
     term_init();
     sec_selftest();
 
-    /* P5：内核线程 + 轮转调度 */
+    /* P21: AC'97 audio; no device -> silent fallback */
+    audio_init();
+    audio_boot_chime();
+
+    /* P5：内核线程 + 轮转调度（每 CPU 就绪队列，见 task.c） */
     sched_init();
     task_create("kthreadA", kthread_demo);
     task_create("kthreadB", kthread_demo);
+
+    /* P15：调度器就绪后再拉起 AP；AP 只跑自己队列上的 kthreadAP，
+     * BSP 的 kthreadA/B 不会被迁移过去。AP 失败时 smp_init 超时返回，
+     * 下面的轮转和后续启动照常进行（单核/降级路径）。 */
+    smp_init();
+
     for (int i = 0; i < 8; i++)
         sched_yield();
-    serial_puts("[kernel] sched: switches=");
-    { char b[16]; itou(sched_switches(), b, 10, 0); serial_puts(b); }
-    serial_puts("\n");
+    {
+        char line[64], *p = line;
+        p = kputs(p, "[kernel] sched: switches=");
+        p = itou(sched_switches(), p, 10, 0);
+        p = kputs(p, "\n");
+        serial_puts(line);
+    }
 
     /* P6：ELF64 用户程序 + ring3 + int 0x80
      * 模拟器（Unicorn）没有 GDT/IDT 模型，iretq 的 CPL 切换会失败；

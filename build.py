@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""构建 UMDos：汇编 6 个阶段 -> 1.44MB 软盘镜像 -> 16MB 硬盘镜像 -> El Torito 启动 ISO。
+"""构建 UMDos: 汇编 6 个阶段 -> 1.44MB 软盘镜像 -> 16MB 硬盘镜像 -> El Torito 启动 ISO。
 
-依赖：nasm、python3、pycdlib（pip install pycdlib）
+依赖: nasm、python3、pycdlib (pip install pycdlib) 
 """
 import os, subprocess, sys, struct, hashlib
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import reprobuild  # noqa: E402  （tools 在 sys.path 之后才能导入）
+import reprobuild  # noqa: E402   (tools 在 sys.path 之后才能导入) 
+
 SRC = os.path.join(ROOT, "src")
+INCLUDE = os.path.join(ROOT, "include")
+KERNEL_INCLUDE = os.path.join(INCLUDE, "kernel")
 INC = os.path.join(SRC, "inc")
 BIN = os.path.join(ROOT, "bin")
 VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
@@ -25,7 +28,7 @@ HDD = os.path.join(ROOT, "UMDos %s hdd.img" % VERSION)
 ISO = os.path.join(ROOT, "UMDos %s.iso" % VERSION)
 
 # 阶段: 名字, 源文件, 扇区数, 起始 LBA, 加载地址
-# P2 四级链：boot -> loader -> head -> kernel
+# P2 四级链: boot -> loader -> head -> kernel
 STAGES = [
     ("boot",   "boot.asm",   1, 0, 0x7C00),
     ("loader", "loader.asm", 8, 1, 0x7E00),
@@ -36,7 +39,7 @@ HDD_SIZE = 16 * 1024 * 1024    # 16MB
 
 # C 内核与文件系统镜像
 KERNEL_LBA = 50
-KERNEL_SECTORS = 448           # 229KB（.bss + P17/P19/P20/P21）
+KERNEL_SECTORS = 448           # 229KB (.bss + P17/P19/P20/P21) 
 FS_LBA = 512
 FS_SECTORS = 256               # 128KB
 KERNEL_SRC = os.path.join(SRC, "kernel")
@@ -47,7 +50,7 @@ ZIG = [sys.executable, "-m", "ziglang", "cc"]
 CFLAGS = ["-target", "x86_64-freestanding", "-ffreestanding", "-fno-stack-protector",
           "-fno-pic", "-mno-red-zone", "-mgeneral-regs-only",
           "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-          "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+          "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", f"-I{KERNEL_INCLUDE}"]
 
 
 def sh(cmd):
@@ -58,8 +61,8 @@ def sh(cmd):
 
 
 def gen_version_header():
-    """把仓库根 VERSION 注入 src/kernel/version.h（单一版本源，P19）。"""
-    path = os.path.join(KERNEL_SRC, "version.h")
+    """把仓库根 VERSION 注入 src/kernel/version.h (单一版本源，P19) 。"""
+    path = os.path.join(KERNEL_INCLUDE, "version.h")
     text = (
         "/* version.h - 由 build.py 从仓库根 VERSION 自动生成，请勿手工修改 */\n"
         "#ifndef UMDOS_VERSION_H\n"
@@ -110,7 +113,7 @@ def layout(buf):
 
 
 def build_user():
-    """编译用户态演示程序（P6）：ELF64，链接到 USER_BASE，然后嵌入内核。"""
+    """编译用户态演示程序 (P6) : ELF64，链接到 USER_BASE，然后嵌入内核。"""
     out = os.path.join(BIN, "user.elf")
     sh(ZIG + ["-target", "x86_64-freestanding", "-ffreestanding", "-nostdlib",
               "-fno-stack-protector", "-fno-pic", "-mcmodel=large", "-mno-red-zone",
@@ -124,15 +127,15 @@ def build_user():
 
 
 def build_smp():
-    """P15：汇编 AP 跳板并嵌入内核。"""
+    """P15: 汇编 AP 跳板并嵌入内核。"""
     out = os.path.join(BIN, "smp.tramp")
     sh(["nasm", "-f", "bin", os.path.join(KERNEL_SRC, "smp_tramp.asm"), "-o", out])
-    hdr = os.path.join(KERNEL_SRC, "smptramp.h")
+    hdr = os.path.join(KERNEL_INCLUDE, "smptramp.h")
     sh([sys.executable, os.path.join(ROOT, "tools", "gen_smptramp.py"), out, hdr])
 
 
 def build_kernel():
-    """编译 C 内核（Zig/Clang，freestanding x86_64），链接到 0x10000 并转成平铺二进制。"""
+    """编译 C 内核 (Zig/Clang，freestanding x86_64) ，链接到 0x10000 并转成平铺二进制。"""
     build_user()
     build_smp()
     obj = os.path.join(BIN, "kobj")
@@ -196,7 +199,7 @@ def build_packages():
 
 
 def build_fs():
-    """生成 UMDFS 文件系统镜像（128KB），放在分区/固定 LBA。"""
+    """生成 UMDFS 文件系统镜像 (128KB) ，放在分区/固定 LBA。"""
     import fsgen
     extra = []
     pkg = os.path.join(ROOT, "packages", "hello.umpkg")
@@ -216,14 +219,14 @@ def build_img():
 
 
 def build_hdd():
-    """16MB 硬盘镜像：MBR 里写一个有效的活动分区表项，便于 BIOS/虚拟机把它当硬盘。"""
+    """16MB 硬盘镜像: MBR 里写一个有效的活动分区表项，便于 BIOS/虚拟机把它当硬盘。"""
     img = bytearray(HDD_SIZE)
     layout(img)
     assert img[446:510] == b"\x00" * 64, "引导代码已经占到分区表位置"
     start_lba, sectors = FS_LBA, 2048
     part = bytearray(16)
     part[0] = 0x80                                  # 活动
-    part[1:4] = bytes([0, 1, 1])                    # 起始 CHS（LBA 寻址时仅供参考）
+    part[1:4] = bytes([0, 1, 1])                    # 起始 CHS (LBA 寻址时仅供参考) 
     part[4] = 0x0C                                  # FAT32 LBA
     part[5:8] = bytes([254, 255, 255])
     struct.pack_into("<I", part, 8, start_lba)
@@ -248,15 +251,15 @@ Sources and build script are in the project folder, not on this CD.
 
 
 def build_efi():
-    """P13：构建 UEFI 加载器与 FAT ESP 镜像。"""
+    """P13: 构建 UEFI 加载器与 FAT ESP 镜像。"""
     efi_dir = os.path.join(ROOT, "efi")
     embed = os.path.join(efi_dir, "efi_embed.h")
     sh([sys.executable, os.path.join(efi_dir, "gen_embed.py"),
         os.path.join(BIN, "kernel.bin"), os.path.join(BIN, "fs.img"), embed])
     out = os.path.join(efi_dir, "bootx64.efi")
-    # -s：去掉带随机 PDB GUID 的 CodeView/调试信息（否则每次链接 GUID 都不同）；
-    # /Brepro：让 PE 头使用基于输出内容的时间戳，而不是链接时的当前时间。
-    # 两者一起才能保证 bootx64.efi 字节稳定（它会被打包进 efi.img 和 ISO）。
+    # -s: 去掉带随机 PDB GUID 的 CodeView/调试信息 (否则每次链接 GUID 都不同) ；
+    # /Brepro: 让 PE 头使用基于输出内容的时间戳，而不是链接时的当前时间。
+    # 两者一起才能保证 bootx64.efi 字节稳定 (它会被打包进 efi.img 和 ISO) 。
     sh(ZIG + ["-target", "x86_64-uefi", "-nostdlib", "-fno-stack-protector",
               "-fno-builtin", "-fno-sanitize=all", "-mno-stack-arg-probe",
               "-s", "-Wl,/Brepro",
@@ -283,7 +286,7 @@ def build_iso():
         iso.add_file(IMG, iso_path="/UMDOS.IMG;1")
         iso.add_eltorito("/UMDOS.IMG;1", bootcatfile="/BOOT.CAT;1",
                          media_name="floppy", boot_load_size=2880, platform_id=0)
-        # P13：UEFI 启动项用 FAT ESP 镜像，写在 /EFI.IMG;1
+        # P13: UEFI 启动项用 FAT ESP 镜像，写在 /EFI.IMG;1
         efi_img_path = os.path.join(ROOT, "efi", "efi.img")
         if os.path.exists(efi_img_path):
             iso.add_file(efi_img_path, iso_path="/EFI.IMG;1")
@@ -296,7 +299,7 @@ def build_iso():
         iso.write(ISO)
         iso.close()
 
-    # 在 Boot Catalog 里追加 UEFI 段（platform 0xEF）：段头 0x90 + 条目 0x88
+    # 在 Boot Catalog 里追加 UEFI 段 (platform 0xEF) : 段头 0x90 + 条目 0x88
     if efi_lba:
         data = bytearray(open(ISO, "rb").read())
         cat_lba = struct.unpack_from("<I", data, 17 * 2048 + 71)[0]
@@ -322,7 +325,7 @@ def build_iso():
 if __name__ == "__main__":
     print("== version ==")
     gen_version_header()
-    # 只重建 UEFI 应用 + FAT ESP + ISO（快速迭代）
+    # 只重建 UEFI 应用 + FAT ESP + ISO (快速迭代) 
     if "--efi-only" in sys.argv:
         print("== efi (P13) =="); build_efi()
         print("== iso =="); build_iso()

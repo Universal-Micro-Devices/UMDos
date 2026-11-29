@@ -1,0 +1,6 @@
+ziglang # Required by build.py
+pycdlib # Required by build.py
+unicorn # Required by tools/_dbg_p15.py
+numpy # Required by tools/emu_ui.py
+pyimage # Required by tools/emu_ui.py
+docx # Required by tools/make_manual_docx.py

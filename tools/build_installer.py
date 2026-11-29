@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""构建 UMDos 安装引导（dev.1 骨架）。
+"""构建 UMDos 安装引导 (dev.1 骨架) 。
 
-与 build.py 的关系：
-  - 不改动 build.py 主体，也不修改任何现有内核源文件；
-  - 复用现有的 FirstMain / NextMain 两个汇编阶段（原样汇编，不改源码），
-    安装引导只在 LBA0 放一个自己的引导扇区，并把安装程序放进 LBA50 起的内核位置。
-  - 产物：bin/installer/installer.img（1.44MB 软盘镜像，供模拟器测试）
-          releases/<版本>/UMDos installer <版本>.iso（El Torito 启动 ISO）
+与 build.py 的关系: 
+  - 不改动 build.py 主体, 也不修改任何现有内核源文件；
+  - 复用现有的 FirstMain / NextMain 两个汇编阶段 (原样汇编, 不改源码) , 
+    安装引导只在 LBA0 放一个自己的引导扇区, 并把安装程序放进 LBA50 起的内核位置。
+  - 产物: bin/installer/installer.img (1.44MB 软盘镜像, 供模拟器测试) 
+          releases/<版本>/UMDos installer <版本>.iso (El Torito 启动 ISO) 
 """
 import hashlib
 import os
@@ -16,11 +16,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import reprobuild  # noqa: E402  （tools 在 sys.path 之后才能导入）
+import reprobuild  # noqa: E402   (tools 在 sys.path 之后才能导入) 
 INST = os.path.join(ROOT, "installer")
+INSTALLER_INCLUDE = os.path.join(ROOT, "include", "installer")
 ISRC = os.path.join(INST, "src")
 BIN = os.path.join(ROOT, "bin", "installer")
-RELEASES = ROOT   # dev.N 版本目录内构建，镜像就放本目录
+RELEASES = ROOT   # dev.N 版本目录内构建, 镜像就放本目录
 
 FLOPPY_SIZE = 1474560
 KERNEL_LBA = 50
@@ -35,7 +36,7 @@ CFLAGS = ["-target", "x86_64-freestanding", "-ffreestanding", "-fno-stack-protec
           "-fno-pic", "-mno-red-zone", "-mno-sse", "-mno-mmx", "-mno-80387",
           "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
           "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
-          "-I", os.path.join(ROOT, "assets", "icons", "generated")]
+          "-I", os.path.join(ROOT, "assets", "icons", "generated"), f"-I{INSTALLER_INCLUDE}"]
 
 C_FILES = ["libk.c", "gfx.c", "input.c", "ata.c", "sha3.c", "fat32.c", "main.c"]
 
@@ -57,7 +58,7 @@ def read_version():
 def gen_version_h(version):
     path = os.path.join(ISRC, "version.h")
     open(path, "w", encoding="utf-8", newline="\n").write(
-        "/* 自动生成，请勿手改：来源是项目根目录 VERSION */\n"
+        "/* 自动生成, 请勿手改: 来源是项目根目录 VERSION */\n"
         "#ifndef INSTALLER_VERSION_H\n#define INSTALLER_VERSION_H\n\n"
         '#define INSTALLER_VERSION "%s"\n\n#endif\n' % version)
     return path
@@ -73,7 +74,7 @@ def build_bin(version):
     if os.path.getsize(boot) != 512:
         raise SystemExit("installer boot sector is not 512 bytes")
 
-    # 2) 复用现有 FirstMain / NextMain：原样汇编，不改源码
+    # 2) 复用现有 FirstMain / NextMain: 原样汇编, 不改源码
     inc = os.path.join(ROOT, "src", "inc") + os.sep
     fm = os.path.join(BIN, "firstmain.bin")
     sh(["nasm", "-f", "bin", "-I", inc, "-l", fm + ".lst", os.path.join(ROOT, "src", "firstmain.asm"), "-o", fm])

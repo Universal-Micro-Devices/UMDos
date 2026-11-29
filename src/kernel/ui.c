@@ -4,13 +4,9 @@
 #include "umdlogo.h"
 #include "input.h"
 #include "fs.h"
-#include "ata.h"
-#include "sha256.h"
 #include "auth.h"
 #include "term.h"
 #include "vfs.h"
-#include "idt.h"
-#include "sha3.h"
 #include "io.h"
 #include "acpi.h"
 #include "version.h"
@@ -168,7 +164,7 @@ static void do_step(int step)
     }
     case 2:                             /* 文件系统（P7 起在 kmain 里挂载） */
         if (!fs_mounted()) {
-            extern int storage_init(struct bootinfo *bi);
+            extern int storage_init(const bootinfo_t *bi);
             storage_init(g_bi);
         }
         load_files = fs_count();
@@ -552,8 +548,6 @@ static int repl_len;
 #define ICON_Y        14
 #define ICON_W        32
 #define ICON_H        32
-#define ICON_W   96
-#define ICON_H   96
 
 /* ---------------- 通用绘制 ---------------- */
 /* ---------------- flat desktop icons (Win10 style, no gradients/shadows) ---------------- */
